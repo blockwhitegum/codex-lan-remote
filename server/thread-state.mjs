@@ -83,16 +83,25 @@ export function activeTurn(state) {
   const latest=getTurns(state).at(-1);
   return latest?.status==='inProgress'?latest:null;
 }
+// Only model-provided visible summaries, never raw reasoning or tool payloads.
+export function visibleSummary(items = []) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i]?.type !== 'reasoning') continue;
+    const value = items[i].summary;
+    const text = Array.isArray(value) ? value.map(part => typeof part === 'string' ? part :
+      typeof part?.text === 'string' ? part.text : '').join('\n') : typeof value === 'string' ? value : '';
+    if (text.trim()) return text.slice(0, 2400);
+  }
+  return '';
+}
 export function summarizeThread(state) {
   const turns = getTurns(state);
-  const active=activeTurn(state);
-  let activity;
-  if(active){
-    const items=active.items||[],last=items.at(-1),reasoning=items.findLast(item=>item.type==='reasoning');
-    const visible=reasoning?.summary;
-    const summary=(typeof visible==='string'?visible:Array.isArray(visible)?visible.map(part=>typeof part==='string'?part:typeof part?.text==='string'?part.text:'').join('\n'):'').slice(0,2400);
-    activity={label:state?.requests?.length?'等待处理审批或输入…':last?.type==='commandExecution'&&last.status==='inProgress'?'正在执行工具…':'正在思考…',summary};
-  }
+  const active = activeTurn(state);
+  const last = active?.items?.at(-1);
+  const activity = active ? {
+    label: state?.requests?.length ? '等待处理审批或输入…' : last?.type === 'commandExecution' && last.status === 'inProgress' ? '正在执行工具…' : '正在思考…',
+    summary: visibleSummary(active.items),
+  } : undefined;
   return {
     activity,
     id: state?.id, cwd: state?.cwd, runtimeStatus: state?.threadRuntimeStatus?.type,

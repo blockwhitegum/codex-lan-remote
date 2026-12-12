@@ -1,14 +1,16 @@
 plugins { id 'com.android.application' }
+def sideBySide = providers.gradleProperty('lanSideBySide').orNull == 'true'
 layout.buildDirectory.set(file(providers.gradleProperty('codexBuildDir').getOrElse('../../.local/android-build/app')))
 android {
     namespace 'dev.codexlan.remote'
     compileSdk 35
     defaultConfig {
-        applicationId 'dev.codexlan.remote'
+        applicationId sideBySide ? 'dev.codexlan.remote.plus' : 'dev.codexlan.remote'
+        manifestPlaceholders = [appLabel: sideBySide ? 'Codex LAN+' : 'Codex LAN']
         minSdk 28
         targetSdk 35
-        versionCode 32
-        versionName '0.5.0'
+        versionCode sideBySide ? 33 : 32
+        versionName sideBySide ? '0.6.0-local' : '0.5.0'
         ndk { abiFilters 'arm64-v8a' }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }

@@ -113,10 +113,12 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
         changed(); reply(response, 200, { revoked: true }); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/threads') {
-        reply(response, 200, { threads: await bridge.catalog(),canCreateThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator }); return;
+        const threads = await bridge.catalog({ force: url.searchParams.get('refresh') === '1' });
+        reply(response, 200, { threads, canCreateThreads: !!bridge.allowSelectedChats && !!bridge.chatCreator }); return;
       }
       if(request.method==='POST'&&url.pathname==='/v1/threads/new'){
         const input=await body(request),id=request.headers['idempotency-key'];
+        if(input.fork !== undefined && typeof input.fork !== 'boolean') throw fail(400, '无效分支请求');
         if(typeof input.baseThreadId!=='string'||input.name!==undefined&&(typeof input.name!=='string'||input.name.length>80))throw fail(400,'请选择项目，会话名称最多 80 字符');
         if(typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))throw fail(400,'缺少有效操作编号');
         const key=`${sessionHash}:${id}`,payloadHash=hash(JSON.stringify({operation:'new-thread',...input}));let operation=idempotency.get(key);
@@ -145,6 +147,15 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
         changed(); reply(response, 200, { selected: input.threadId }); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/state') {
+        // Pin each poll to its intended chat. A cancelled /select may complete
+        // late and change the device's legacy default after another selection.
+        const selectedId = url.searchParams.get('threadId') || selections.get(sessionHash);
+        // 0.5 clients remember an open subscription across a server restart.
+        // Ask them to renegotiate once instead of silently returning no chat.
+        if (!selectedId && !url.searchParams.has('threadId') && url.searchParams.has('after') &&
+            url.searchParams.get('delta') === '1' && !syncWindows.has(sessionHash)) {
+          throw fail(409, '服务已重启，请重新同步会话');
+        }
         if (url.searchParams.get('after') === String(version) && (url.searchParams.get('delta') !== '1' || syncWindows.has(sessionHash))) {
           if (waiters.size >= 32) throw fail(429, '连接过多');
           await new Promise(resolve => {
@@ -154,10 +165,10 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
         }
         if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
         if (url.searchParams.get('delta') === '1') {
-          const result = mobileStateWindow(prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)), syncWindows.get(sessionHash), version, url.searchParams.get('after'));
+          const result = mobileStateWindow(prioritizeThreads(bridge.snapshot(),selectedId), syncWindows.get(sessionHash), version, url.searchParams.get('after'));
           syncWindows.set(sessionHash, result.baseline);
           reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, ...result.payload });
-        } else reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, threads: prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)) });
+        } else reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, threads: prioritizeThreads(bridge.snapshot(),selectedId) });
         return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {
@@ -181,14 +192,20 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
             try {
               const result = await bridge.command(input.threadId, input);
               server.emit('controlAction', { ...action, ok: true }); return result;
-            } catch (error) { server.emit('controlAction', { ...action, ok: false }); throw error; }
+            } catch (error) {
+              const code = error.code === 'WRITER_HELD' ? 'WRITER_HELD' : 'COMMAND_FAILED';
+              server.emit('controlAction', { ...action, ok: false, code }); throw error;
+            }
           }) };
           idempotency.set(key, operation);
           locks.set(input.threadId, operation.promise);
           // Both success and failure stay cached: an uncertain mutation is not replayed.
         }
         try { reply(response, 200, await operation.promise); }
-        catch (error) { throw fail(error.status || 409, error.message); }
+        catch (error) {
+          if (error.code === 'WRITER_HELD') { reply(response, 409, { error: error.message, code: error.code }); return; }
+          throw fail(error.status || 409, error.message);
+        }
         return;
       }
       throw fail(404, '接口不存在');

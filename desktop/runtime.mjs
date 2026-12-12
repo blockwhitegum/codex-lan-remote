@@ -86,7 +86,9 @@ export class GatewayRuntime {
       address: active ? `https://${active.config.host}:${active.config.port}` : null,
       lanAddress: active?.config.lanHost ? `https://${active.config.lanHost}:${active.config.port}` : null,
       fingerprint: this.identity?.fingerprint, deviceId: this.identity?.deviceId,
-      chats: active?.bridge.snapshot().map(row => ({ id: row.id, name: row.name, ready: row.ready, writable: row.writable })) || [],
+      mobileTasks: active?.bridge.client?.runs?.size ?? 0,
+      chats: active?.bridge.snapshot().map(row => ({ id: row.id, name: row.name, ready: row.ready, writable: row.writable,
+        syncStatus: row.syncStatus, active: !!row.activeTurnId })) || [],
       devices: active?.gateway.listDevices() || [] };
   }
   pairing(rotate = false) {

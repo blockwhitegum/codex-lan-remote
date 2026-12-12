@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { spawn, execFile } from 'node:child_process';
 import { open, stat } from 'node:fs/promises';
@@ -15,9 +16,41 @@ const lifecycle = /"type"\s*:\s*"(task_started|task_complete|turn_aborted)"/;
 const readBlockSize = 64 * 1024;
 const maxLifecycleScan = 16 * 1024 * 1024;
 const busyMessage = '电脑上的这一轮还在执行，请等它完成后再从手机续发';
+const maxSummaryParts = 32;
+const maxSummaryLength = 2400;
 
 function input(text) {
   return [{ type: 'text', text, text_elements: [] }];
+}
+
+function recordItem(items, item) {
+  if (item.type !== 'reasoning') {
+    items.set(item.id, item);
+    return;
+  }
+  const summary = Array.isArray(item.summary)
+    ? item.summary.slice(0, maxSummaryParts).map(part => typeof part === 'string' ? part.slice(0, maxSummaryLength) : '')
+    : [];
+  // Some snapshots omit a summary that the server has already streamed.
+  items.set(item.id, {
+    id: item.id,
+    type: 'reasoning',
+    summary: summary.some(Boolean) ? summary : items.get(item.id)?.summary ?? [],
+  });
+}
+
+function appendReasoningSummary(items, { itemId, summaryIndex, delta }) {
+  if (typeof itemId !== 'string' || !itemId || !Number.isInteger(summaryIndex) || summaryIndex < 0 || summaryIndex >= maxSummaryParts
+    || typeof delta !== 'string' || !delta) return false;
+  const item = items.get(itemId);
+  if (item && item.type !== 'reasoning') return false;
+  const summary = item?.summary.slice() ?? [];
+  const previous = summary[summaryIndex] ?? '';
+  const additional = delta.slice(0, maxSummaryLength - previous.length);
+  if (!additional) return false;
+  summary[summaryIndex] = previous + additional;
+  items.set(itemId, { id: itemId, type: 'reasoning', summary });
+  return true;
 }
 
 function classifyHistoryLine(line) {
@@ -25,7 +58,7 @@ function classifyHistoryLine(line) {
   try {
     const { type, payload } = JSON.parse(line);
     if (type !== 'event_msg' || !lifecycleEvents.has(payload?.type)) return null;
-    return payload.type;
+    return { type: payload.type, turnId: typeof payload.turn_id === 'string' ? payload.turn_id : undefined };
   } catch {
     return null;
   }
@@ -34,6 +67,10 @@ function classifyHistoryLine(line) {
 // The read-only server can reconstruct another process's unfinished turn as
 // interrupted. Check the persisted lifecycle too, so it cannot be resumed early.
 export async function savedTurnBusy(path, size) {
+  return (await savedLifecycle(path, size))?.type === 'task_started';
+}
+
+async function savedLifecycle(path, size) {
   const file = await open(path, 'r');
   try {
     const end = Math.max(0, size - maxLifecycleScan);
@@ -49,14 +86,14 @@ export async function savedTurnBusy(path, size) {
       for (let i = bytes.length - 1; i >= 0; i--) {
         if (bytes[i] !== 10) continue;
         const event = classifyHistoryLine(bytes.toString('utf8', i + 1, lineEnd));
-        if (event) return event === 'task_started';
+        if (event) return event;
         lineEnd = i;
       }
       suffix = bytes.subarray(0, lineEnd);
       cursor = position;
     }
     if (end > 0) throw Error('暂时无法确认上一轮是否已结束');
-    return classifyHistoryLine(suffix.toString('utf8')) === 'task_started';
+    return classifyHistoryLine(suffix.toString('utf8'));
   } finally {
     await file.close();
   }
@@ -80,7 +117,7 @@ class AppServerRun extends EventEmitter {
       windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     });
     this.child.stdin.on('error', () => {});
-    this.child.once('error', () => this.finish());
+    this.child.once('error', () => this.finish(Error('无法启动 Codex 进程，请检查桌面版是否正在更新')));
     this.child.once('exit', () => this.finish());
     this.lines = createInterface({ input: this.child.stdout });
     this.lines.on('line', line => {
@@ -98,9 +135,9 @@ class AppServerRun extends EventEmitter {
           // Map the writer conflict without exposing provider URLs or input.
           const writerHeld = pending.method === 'thread/resume'
             && /already has (an active|a live local) writer/i.test(row.error.message || '');
-          pending.reject(Error(writerHeld
-            ? '桌面仍占用这个聊天。请等电脑上的任务完成并退出 Codex 桌面端，再从手机续发'
-            : 'Codex App Server 未接受 ' + pending.method + ' 请求，请检查电脑端的模型配置和权限'));
+          pending.reject(writerHeld
+            ? Object.assign(Error('桌面仍占用这个聊天。可在手机新建分支继续，或待桌面释放后重试'), { code: 'WRITER_HELD' })
+            : Error('Codex App Server 未接受 ' + pending.method + ' 请求，请检查电脑端的模型配置和权限'));
         } else {
           pending.resolve(row.result);
         }
@@ -141,14 +178,14 @@ class AppServerRun extends EventEmitter {
     });
   }
 
-  finish() {
+  finish(error = Error('App Server 连接已断开')) {
     if (this.ended) return;
     this.ended = true;
     this.lines?.close();
     this.child.stdin.end();
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer);
-      entry.reject(Error('App Server 连接已断开'));
+      entry.reject(error);
     }
     this.pending.clear();
     this.emit('ended');
@@ -167,8 +204,9 @@ export class AppServerClient extends EventEmitter {
   isAppServer = true;
   initialized = false;
 
-  constructor({ binary, reader, controlThreadIds }) {
+  constructor({ binary, reader, controlThreadIds, resolveBinary = resolveDesktopBinary }) {
     super();
+    this.resolveBinary = resolveBinary;
     this.binary = binary;
     this.reader = reader;
     this.controlThreadIds = new Set(controlThreadIds);
@@ -180,7 +218,7 @@ export class AppServerClient extends EventEmitter {
 
   async connect() {
     await assertUnprivileged();
-    this.binary = await resolveDesktopBinary(this.binary);
+    this.binary = await this.resolveBinary(this.binary);
     await this.reader.connect();
     this.initialized = true;
     this.timer = setInterval(() => {
@@ -210,29 +248,57 @@ export class AppServerClient extends EventEmitter {
     if (!this.runs.has(id)) this.settings.delete(id);
   }
 
-  async readSaved(id) {
+  async readSaved(id, { allowHistoryOnly = false } = {}) {
     const thread = await this.reader.savedThread(id);
-    if (!thread?.path || !thread.path.endsWith('.jsonl')) throw Error('只能续聊已保存在本机的会话');
-    const info = await stat(thread.path);
-    return { thread, info, key: info.mtimeMs + ':' + info.size };
+    if (thread?.path?.endsWith('.jsonl')) {
+      try {
+        const info = await stat(thread.path);
+        return { thread, info, key: info.mtimeMs + ':' + info.size };
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw Error('无法核实本地会话状态，请稍后重试');
+      }
+    }
+    // The current desktop can serve turns from its own storage even when a
+    // legacy rollout path no longer exists. Never infer write access from that.
+    if (allowHistoryOnly && thread) return { thread };
+    throw Error('无法确认本地会话状态，请先重新同步');
   }
 
   async refresh(id, entry) {
     if (entry.loading || this.runs.has(id)) return;
     entry.loading = true;
     try {
-      const { thread, info, key } = await this.readSaved(id);
-      if (key === entry.key) return;
-      const busy = await savedTurnBusy(thread.path, info.size);
-      const turns = await this.reader.turns(id);
-      const after = await stat(thread.path);
-      if (after.size !== info.size || after.mtimeMs !== info.mtimeMs) return;
+      const { thread, info, key } = await this.readSaved(id, { allowHistoryOnly: true });
+      const active = thread.status?.type === 'active';
+      if (info && key === entry.key && active === entry.active) return;
+      let lifecycle, verified = false;
+      if (info) {
+        try { lifecycle = await savedLifecycle(thread.path, info.size); verified = true; }
+        catch { /* A partial record or a large tail must not hide the saved transcript. */ }
+      }
+      const busy = active || lifecycle?.type === 'task_started';
+      const progress = busy ? { turnId: lifecycle?.type === 'task_started' ? lifecycle.turnId : undefined } : undefined;
+      const turns = await this.reader.turns(id, { progress });
+      const after = info && await stat(thread.path);
       if (this.watched.get(id) !== entry || this.runs.has(id)) return;
-      entry.key = key;
-      this.emit('savedState', { conversationId: id, turns, cwd: thread.cwd, ready: !busy, revision: ++this.revision });
+      const changing = info && (after.size !== info.size || after.mtimeMs !== info.mtimeMs);
+      // Publish a useful read-only window even during sustained writes. Retry
+      // on the next tick, never mark a changing/unknown snapshot writable.
+      const syncStatus = busy ? 'desktopBusy' : changing ? 'syncing' : !verified ? 'historyOnly' : 'ready';
+      if (!verified) {
+        const digest = createHash('sha256').update(JSON.stringify([syncStatus, turns, progress])).digest('hex');
+        if (entry.key === digest) return;
+        entry.key = digest;
+      } else entry.key = changing ? undefined : key;
+      entry.active = active;
+      entry.failed = false;
+      this.emit('savedState', { conversationId: id, turns, cwd: thread.cwd, ready: syncStatus === 'ready',
+        syncStatus, desktopActivity: busy ? { label: '电脑正在处理 · 已保存的进度', summary: progress.summary || '' } : undefined,
+        revision: ++this.revision });
     } catch (error) {
       entry.key = undefined;
-      if (this.watched.get(id) === entry && !this.runs.has(id)) {
+      if (!entry.failed && this.watched.get(id) === entry && !this.runs.has(id)) {
+        entry.failed = true;
         this.emit('savedStateUnavailable', id);
       }
       throw error;
@@ -291,7 +357,7 @@ export class AppServerClient extends EventEmitter {
     if (params.threadId !== run.id) return;
     if (method === 'turn/started' || method === 'turn/completed') {
       run.turn = params.turn;
-      for (const item of run.turn.items || []) run.items.set(item.id, item);
+      for (const item of run.turn.items || []) recordItem(run.items, item);
       if (method === 'turn/completed') {
         run.approvals.clear();
         // Finished history is persisted by the server. Let the next refresh
@@ -299,7 +365,10 @@ export class AppServerClient extends EventEmitter {
         run.finishTimer = setTimeout(() => run.rpc.close(), 600);
       }
     } else if (method === 'item/started' || method === 'item/completed') {
-      run.items.set(params.item.id, params.item);
+      recordItem(run.items, params.item);
+    } else if (method === 'item/reasoning/summaryTextDelta') {
+      if (run.turn?.status !== 'inProgress' || params.turnId !== run.turn.id
+        || !appendReasoningSummary(run.items, params)) return;
     } else if (method === 'item/agentMessage/delta' || method === 'item/commandExecution/outputDelta') {
       const agent = method === 'item/agentMessage/delta';
       const field = agent ? 'text' : 'aggregatedOutput';
@@ -313,7 +382,7 @@ export class AppServerClient extends EventEmitter {
     this.publish(run);
   }
 
-  async startTurn(id, text) {
+  async startTurn(id, text, { expectedLastTurnId } = {}) {
     if (!this.initialized || !this.controlThreadIds.has(id)) throw Error('此聊天未授权续发');
     if (this.runs.has(id)) throw Error('这一轮尚未结束，请稍后重试');
     if (this.runs.size >= 3) throw Error('当前有多个手机任务正在运行，请稍后重试');
@@ -324,6 +393,13 @@ export class AppServerClient extends EventEmitter {
     try {
       const { thread, key } = await this.assertIdle(id);
       const latestTurnId = await this.reader.latestSavedTurnId(id);
+      if (expectedLastTurnId !== undefined && expectedLastTurnId !== (latestTurnId || '')) {
+        throw Error('电脑上已有新消息，请刷新后核对再发送');
+      }
+      if (!this.initialized) throw Error('手机连接已停止');
+      // The Store may replace Codex while this long-lived gateway and its
+      // read-only child still work. Revalidate at spawn, BEFORE any mutation.
+      this.binary = await this.resolveBinary(this.binary);
       if (!this.initialized) throw Error('手机连接已停止');
       run.rpc = new AppServerRun(this.binary);
       run.rpc.on('message', message => this.onMessage(run, message));
@@ -359,11 +435,17 @@ export class AppServerClient extends EventEmitter {
       });
       if (!run.turn) {
         run.turn = turn;
-        for (const item of turn.items || []) run.items.set(item.id, item);
+        for (const item of turn.items || []) recordItem(run.items, item);
         this.publish(run);
       }
     } catch (error) {
-      if (!startedRequest || !String(error.message).includes('确认超时')) {
+      if (startedRequest && String(error.message).includes('确认超时')) {
+        // A late turn/started still belongs to us. Never replay the command.
+        if (!run.turn) {
+          run.startTimer = setTimeout(() => { if (!run.turn) run.rpc.close(); }, 30000);
+          run.startTimer.unref();
+        }
+      } else {
         if (run.rpc) run.rpc.close();
         else this.finishRun(run);
       }
@@ -372,6 +454,7 @@ export class AppServerClient extends EventEmitter {
   }
 
   finishRun(run) {
+    clearTimeout(run.startTimer);
     clearTimeout(run.finishTimer);
     if (this.runs.get(run.id) !== run) return;
     this.runs.delete(run.id);
@@ -387,7 +470,7 @@ export class AppServerClient extends EventEmitter {
     const selection = this.settings.get(id);
     if (selection) return selection;
     const run = this.runs.get(id);
-    return run?.settings ? { model: run.settings.model, reasoningEffort: run.settings.effort } : null;
+    return run?.settings ? { model: run.settings.model, reasoningEffort: run.settings.effort, serviceTier: run.settings.serviceTier } : null;
   }
 
   async updateModelSettings(id, model, reasoningEffort, { serviceTier } = {}) {

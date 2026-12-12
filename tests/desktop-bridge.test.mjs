@@ -166,3 +166,59 @@ test('current turn comes from the live owner, never an unfinished history snapsh
   client.emit('disconnected');
   assert.equal(bridge.snapshot()[0].activeTurnId, '');
 });
+
+
+test('refresh coalesces requests and a subscribed title follows desktop renames', async t => {
+  const { bridge } = fixture([]);
+  t.after(() => bridge.close());
+  await bridge.connect();
+  await bridge.openThread('other');
+  let calls = 0;
+  bridge.historyReader.list = async () => { calls++; return [{ id: 'other', name: 'Renamed' }]; };
+  await Promise.all([bridge.catalog({ force: true }), bridge.catalog({ force: true })]);
+  assert.equal(calls, 1);
+  assert.equal(bridge.snapshot()[0].name, 'Renamed');
+});
+
+test('standalone creation and explicit forks never open a competing desktop writer', async t => {
+  const created = [];
+  let shows = 0;
+  const { bridge, client } = fixture([{ id: 'active', name: 'Source' }], {
+    allowSelectedChats: true,
+    chatCreator: { create: async options => { created.push(options); return { id: 'copy' + created.length, name: options.name }; }, show: async () => { shows++; } },
+  });
+  t.after(() => bridge.close());
+  client.isAppServer = true;
+  await bridge.connect();
+  const saved = ready => client.emit('savedState', { conversationId: 'active', cwd: 'test', ready,
+    turns: [], revision: ready ? 3 : 2, syncStatus: ready ? 'ready' : 'desktopBusy' });
+  saved(false);
+  await assert.rejects(bridge.createThread({ baseThreadId: 'active', fork: true }), /同步或执行完成/);
+  saved(true);
+  await bridge.createThread({ baseThreadId: 'active' });
+  await bridge.createThread({ baseThreadId: 'active', fork: true });
+  assert.equal(created[0].forkFrom, undefined);
+  assert.equal(created[1].forkFrom, 'active');
+  assert.equal(shows, 0);
+});
+
+test('in-flight chat creation reserves its slot even when another phone selects concurrently', async t => {
+  let signal, release;
+  const started = new Promise(resolve => { signal = resolve; });
+  const waiting = new Promise(resolve => { release = resolve; });
+  const fixed = Array.from({length: 23}, (_, i) => ({id: 'pinned-' + i}));
+  const { bridge } = fixture(fixed, { allowSelectedChats: true, chatCreator: {
+    create: async () => { signal(); return waiting; }, show: async () => {},
+  } });
+  t.after(() => bridge.close());
+  bridge.historyReader.threadDirectories = new Map([['active', 'test']]);
+  await bridge.connect();
+  const create = bridge.createThread({baseThreadId:'active'});
+  await started;
+  await assert.rejects(bridge.openThread('other'), /稍后再切换/);
+  release({id:'new', name:'created'});
+  await create;
+  assert.equal(bridge.entries.size, 24);
+  assert.equal(bridge.pendingCreations, 0);
+  assert.ok(bridge.entries.has('new'));
+});

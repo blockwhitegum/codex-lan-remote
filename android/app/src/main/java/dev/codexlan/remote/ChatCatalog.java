@@ -10,7 +10,14 @@ final class ChatCatalog {
             JSONArray source=state.optJSONArray(key);if(source==null)continue;
             for(int i=0;i<source.length();i++){
                 JSONObject next=source.getJSONObject(i);String id=next.getString("id");JSONObject row=rows.get(id);
-                if(row==null){row=new JSONObject(next.toString());rows.put(id,row);}else for(String field:new String[]{"name","ready","historyReady"})if(next.has(field))row.put(field,next.get(field));
+                if(row==null){ row=new JSONObject(); rows.put(id,row); }
+                // The drawer never needs the transcript or private tool detail.
+                for (String field : new String[]{"id","groupId","groupName","groupOrder","order","pinned","projectPinned","updatedAt",
+                        "name","ready","historyReady","syncStatus","activeTurnId","metadataOnly","writable","canFork"}) {
+                    if (!next.has(field)) continue;
+                    if ("threads".equals(key) && row.has(field) && !Arrays.asList("ready","historyReady","syncStatus","activeTurnId","metadataOnly","writable","canFork").contains(field)) continue;
+                    row.put(field,next.get(field));
+                }
             }
         }
         ArrayList<JSONObject> result=new ArrayList<>(rows.values());

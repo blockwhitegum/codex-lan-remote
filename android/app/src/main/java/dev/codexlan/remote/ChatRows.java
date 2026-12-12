@@ -64,6 +64,12 @@ final class ChatRows {
         List<Row> rows=new ArrayList<>();
         String chat=thread.optString("id");
         JSONArray turns=thread.optJSONArray("turns");
+        if (thread.optBoolean("historyLimited") && turns != null && turns.length() > 0) {
+            String note = turns.getJSONObject(turns.length()-1).optBoolean("previewOnly")
+                ? "本轮内容过长，仅显示部分文字。完整内容请在电脑查看。"
+                : "对话较长，手机仅显示最近 " + turns.length() + " 轮。";
+            rows.add(new Row(chat+":history-limit", "notice", new JSONObject().put("text", note)));
+        }
         if(turns==null || turns.length()==0) rows.add(new Row(chat+":welcome","welcome",new JSONObject()));
         else for(int i=0;i<turns.length();i++) {
             JSONObject turn=turns.getJSONObject(i);
@@ -87,6 +93,12 @@ final class ChatRows {
         }
         JSONArray confirmed=thread.optJSONArray("confirmedMessages");if(confirmed!=null)for(int i=0;i<confirmed.length();i++){JSONObject item=confirmed.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":sent:"+item.optString("id"),"user",item));}
         JSONArray queued=thread.optJSONArray("queuedMessages");if(queued!=null)for(int i=0;i<queued.length();i++){JSONObject item=queued.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":queued:"+item.optString("id"),"user",new JSONObject().put("text",item.optString("text")).put("delivery",item.optString("status").equals("outcome-unknown")?"发送状态待确认":"已排队 · 等待执行")));}
+        JSONObject desktop = thread.optJSONObject("desktopActivity");
+        if (!thread.optBoolean("ready") && !thread.optBoolean("metadataOnly") && desktop != null
+                && "desktopBusy".equals(thread.optString("syncStatus"))) {
+            rows.removeIf(row -> row.type.equals("welcome"));
+            rows.add(new Row(chat+":desktop", "activity", desktop));
+        }
         JSONObject activity=thread.optJSONObject("activity");
         if(thread.optBoolean("ready")&&!thread.optString("activeTurnId").isEmpty())rows.add(new Row(chat+":activity","activity",activity==null?new JSONObject().put("label","正在思考…"):activity));
         JSONArray approvals=thread.optJSONArray("approvals");

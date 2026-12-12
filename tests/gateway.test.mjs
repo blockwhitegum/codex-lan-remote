@@ -231,3 +231,30 @@ test('file bytes require pairing and an exact file reference in the authorized c
   assert.equal((await f.request('GET','/v1/file?threadId=allowed-chat&id=unknown&path='+encodeURIComponent(join(root,'result.txt')),undefined,headers)).status,403);
   await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);assert.equal((await f.request('GET',route,undefined,headers)).status,401);
 });
+
+
+test('a poll pins its chat even after another selection, and writer conflicts have a specific code', async t => {
+  const f = await fixture(t), token = await f.pair(), headers = { authorization: 'Bearer ' + token };
+  f.bridge.snapshot = () => ['allowed-chat','other'].map(id => ({id, turns: [{id:'t',input:id}]}));
+  await f.request('POST','/v1/select',{threadId:'allowed-chat'},headers);
+  const { data } = await f.request('GET','/v1/state?delta=1&threadId=other', undefined, headers);
+  assert.equal(data.threads[0].id, 'other');
+  assert.equal(data.threads[0].turns[0].input, 'other');
+  assert.equal(data.threads[1].turns[0].input, undefined);
+  f.bridge.command = async () => { throw Object.assign(Error('occupied'),{code:'WRITER_HELD'}); };
+  const response = await f.request('POST','/v1/command',{threadId:'other',op:'start',text:'example'},
+    {...headers,'idempotency-key':'mobile-writer-test-001'});
+  assert.equal(response.status,409);
+  assert.equal(response.data.code,'WRITER_HELD');
+});
+
+
+test('legacy phones with a lost subscription are asked to re-select instead of polling an empty gateway', async t => {
+  const f = await fixture(t), token = await f.pair(), headers = {authorization:'Bearer ' + token};
+  const lost = await f.request('GET','/v1/state?delta=1&after=17',undefined,headers);
+  assert.equal(lost.status,409);
+  assert.equal((await f.request('POST','/v1/select',{threadId:'allowed-chat'},headers)).status,200);
+  const fresh = await f.request('GET','/v1/state?delta=1',undefined,headers);
+  assert.equal(fresh.data.sync,'full');
+  assert.equal(fresh.data.threads[0].id,'allowed-chat');
+});

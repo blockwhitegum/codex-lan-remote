@@ -2,11 +2,13 @@ import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {resolveDesktopBinary} from './desktop-binary.mjs';
 
-// A separate, narrowly scoped client creates empty chats only. Existing chats are never resumed here.
+// Create an empty thread, or fork a specifically selected thread on request.
+// Never resume an existing writer or start a turn in this client.
 export class ChatCreator {
   constructor(binary,{launch=launchDesktopThread}={}){this.binary=binary;this.launch=launch;}
-  async create({cwd,name,model}){
+  async create({cwd,name,model,forkFrom}){
     const binary=await resolveDesktopBinary(this.binary),child=spawn(binary,['app-server','--listen','stdio://'],{windowsHide:true,stdio:['pipe','pipe','pipe']});
+    const exited = new Promise(resolve => child.once('close', resolve));
     const pending=new Map();let sequence=0,startedId;
     const fail=()=>{for(const entry of pending.values()){clearTimeout(entry.timer);entry.reject(Error('新建会话连接中断'));}pending.clear();};
     child.on('error',fail);child.on('exit',fail);child.stdin.on('error',()=>{});child.stderr.on('data',()=>{});
@@ -14,7 +16,12 @@ export class ChatCreator {
     const request=(method,params)=>new Promise((resolve,reject)=>{const id=++sequence,timer=setTimeout(()=>{pending.delete(id);reject(Error('新建会话回执超时，请先检查列表，避免重复创建'));},20000);pending.set(id,{resolve,reject,timer});child.stdin.write(JSON.stringify({id,method,params})+'\n',error=>{if(error){pending.delete(id);clearTimeout(timer);reject(Error('新建会话连接不可用'));}});});
     try{
       await request('initialize',{clientInfo:{name:'codex_lan_create',version:'0.5.0'},capabilities:{experimentalApi:true}});child.stdin.write('{"method":"initialized"}\n');
-      const result=await request('thread/start',{cwd,ephemeral:false,...model?{model}:{}});startedId=result?.thread?.id;
+      const options = { cwd, ephemeral: false, ...(model ? { model } : {}) };
+      const result = forkFrom
+        ? await request('thread/fork', { ...options, threadId: forkFrom, excludeTurns: true, sandbox: 'workspace-write', approvalPolicy: 'on-request' })
+        : await request('thread/start', options);
+      startedId = result?.thread?.id;
+      if (forkFrom && startedId === forkFrom) throw Error('未生成独立分支');
       if(!/^[a-f0-9-]{36}$/.test(startedId||''))throw Error('桌面返回的会话编号无效');
       // An untouched thread/start is not reopenable by the desktop yet. Persist
       // a default title before handing it off, without asking the user to name it.
@@ -22,7 +29,12 @@ export class ChatCreator {
       try{await request('thread/name/set',{threadId:startedId,name:title});}
       catch{throw Error('新会话已创建但尚未保存，请先同步列表，避免重复创建');}
       return {id:startedId,name:title,cwd};
-    }finally{lines.close();child.stdin.end();const timer=setTimeout(()=>child.kill(),1000);timer.unref();fail();}
+    } finally {
+      lines.close(); child.stdin.end(); fail();
+      // Release the new thread's writer before the first mobile turn can arrive.
+      const timer = setTimeout(() => child.kill(), 2000);
+      try { await exited; } finally { clearTimeout(timer); }
+    }
   }
   async show(id){return this.launch(id);}
 }

@@ -1,7 +1,8 @@
-param(
+﻿param(
     [string]$SdkPath,
     [string]$JavaPath,
-    [string]$GradlePath
+    [string]$GradlePath,
+    [switch]$SideBySide
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
@@ -39,7 +40,8 @@ $taskProperties = -join ($taskProperties.ToCharArray() | ForEach-Object { if ([i
 Set-Content -LiteralPath (Join-Path $taskRoot 'android\local.properties') -Value $taskProperties -Encoding ascii
 $taskResolvedBuild = [System.IO.Path]::GetFullPath($taskAndroidBuild)
 if (-not $taskResolvedBuild.StartsWith([System.IO.Path]::GetFullPath($taskRoot) + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '构建清理目标不在项目内' }
-& $GradlePath -p (Join-Path $taskRoot 'android') "-PcodexBuildDir=$taskAndroidBuild" --no-daemon --console=plain clean compileDebugUnitTestJavaWithJavac assembleDebug
+$taskVariant = if ($SideBySide) { 'true' } else { 'false' }
+& $GradlePath "-PlanSideBySide=$taskVariant" -p (Join-Path $taskRoot 'android') "-PcodexBuildDir=$taskAndroidBuild" --no-daemon --console=plain clean compileDebugUnitTestJavaWithJavac assembleDebug
 if ($LASTEXITCODE -ne 0) { throw 'Android 构建失败' }
 # Run the compiled JVM tests directly: Gradle 8.9's worker argfile cannot resolve
 # this Windows workspace's non-ASCII classpaths. This still runs real JUnit tests.
@@ -52,5 +54,6 @@ $taskClasspath = @((Join-Path $taskAndroidBuild 'intermediates\javac\debug\compi
 if ($LASTEXITCODE -ne 0) { throw 'Android 状态逻辑测试失败' }
 $taskOutput = Join-Path $taskRoot '.local\releases'
 New-Item -ItemType Directory -Force -Path $taskOutput | Out-Null
-Copy-Item -LiteralPath (Join-Path $taskAndroidBuild 'outputs\apk\debug\app-debug.apk') -Destination (Join-Path $taskOutput 'codex-lan-0.5.0.apk') -Force
-Write-Output (Join-Path $taskOutput 'codex-lan-0.5.0.apk')
+$taskApk = if ($SideBySide) { 'codex-lan-plus-0.6.0-local.apk' } else { 'codex-lan-0.5.0.apk' }
+Copy-Item -LiteralPath (Join-Path $taskAndroidBuild 'outputs\apk\debug\app-debug.apk') -Destination (Join-Path $taskOutput $taskApk) -Force
+Write-Output (Join-Path $taskOutput $taskApk)

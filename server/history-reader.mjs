@@ -5,6 +5,7 @@ import { turnTimeline, turnInput } from './turn-timeline.mjs';
 import { accountUsage } from './account-usage.mjs';
 import { desktopSidebar, groupThreads, PINNED_SECTION_ID } from './sidebar.mjs';
 import { resolveDesktopBinary } from './desktop-binary.mjs';
+import { visibleSummary } from './thread-state.mjs';
 import { taskFailure } from './task-failure.mjs';
 export class HistoryReader {
   constructor(binary, {sidebarReader = desktopSidebar} = {}) { this.binary = binary; this.sidebarReader=sidebarReader;this.pending = new Map(); this.sequence = 0; }
@@ -110,11 +111,19 @@ export class HistoryReader {
     });
     return data?.[0]?.id;
   }
-  async turns(threadId, {limit=50} = {}) {
+  async turns(threadId, {limit=50, progress} = {}) {
     await this.connect();
     const value = await this.request('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'full' });
+    // Capture progress only for a confirmed, currently running desktop task. The
+    // other server may reconstruct that turn as interrupted while it is running.
+    const latest = value.data?.[0];
+    const active = progress && latest && (progress.turnId ? latest.id === progress.turnId : latest.status === 'inProgress');
+    if (active) progress.summary = visibleSummary(latest.items);
     return (value.data || []).reverse().map(turn => ({
-      id: turn.id, status: turn.status, startedAtMs: turn.startedAt ? turn.startedAt * 1000 : undefined,failureReason:taskFailure(turn),
+      id: turn.id,
+      // This is a display/notification baseline, never a live control handle.
+      status: active && turn === latest && turn.status === 'interrupted' ? 'inProgress' : turn.status,
+      startedAtMs: turn.startedAt ? turn.startedAt * 1000 : undefined, failureReason: taskFailure(turn),
       input: turnInput(turn),
       agentMessages: (turn.items || []).filter(item => item.type === 'agentMessage').map(item => item.text),
       timeline: turnTimeline(turn.items),

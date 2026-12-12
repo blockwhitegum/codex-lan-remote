@@ -7,6 +7,32 @@ import java.util.Iterator;
 
 /** Merge wire snapshots without erasing locally retained history on a reconnect. */
 final class MobileState {
+    static JSONObject findThread(JSONObject state, String id) {
+        JSONArray rows = state == null ? null : state.optJSONArray("threads");
+        if (rows != null) for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.optJSONObject(i);
+            if (row != null && row.optString("id").equals(id)) return row;
+        }
+        return null;
+    }
+    static boolean needsSelection(JSONObject snapshot, String id) {
+        if (id == null || id.isEmpty()) return false;
+        JSONObject row = findThread(snapshot, id);
+        return row == null || row.optBoolean("metadataOnly");
+    }
+    static boolean canApplyDelta(JSONObject previous, JSONObject incoming) {
+        return !"delta".equals(incoming.optString("sync")) || (previous != null &&
+            incoming.optLong("baseVersion", -1) == previous.optLong("version", -2));
+    }
+    static String lastTurnId(JSONObject thread) {
+        JSONArray turns = thread == null ? null : thread.optJSONArray("turns");
+        JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length()-1);
+        return last == null ? "" : last.optString("id");
+    }
+    static String effectiveSendMode(JSONObject thread, String preferred) {
+        // The standalone server can steer, but does not have the native queue.
+        return thread != null && thread.optBoolean("queueSupported") ? preferred : "steer";
+    }
     static String replacementSelection(JSONArray catalog,String missing){
         if(catalog!=null)for(int i=0;i<catalog.length();i++){JSONObject row=catalog.optJSONObject(i);if(row!=null&&!row.optString("id").isEmpty()&&!row.optString("id").equals(missing))return row.optString("id");}return "";
     }
@@ -15,14 +41,14 @@ final class MobileState {
         if(before!=null)for(int i=0;i<before.length();i++){
             JSONObject row=before.getJSONObject(i);
             if(row.optString("id").equals(history.optString("id"))){found=true;
-                if(row.optBoolean("ready")&&!row.optBoolean("metadataOnly"))row=copyFields(row);
+                if((row.optBoolean("ready")||row.has("syncStatus"))&&!row.optBoolean("metadataOnly"))row=copyFields(row);
                 else{
                     JSONObject live=row;
                     LinkedHashMap<String,JSONObject> turns=new LinkedHashMap<>();for(JSONObject source:new JSONObject[]{row,history}){JSONArray items=source.optJSONArray("turns");if(items!=null)for(int j=0;j<items.length();j++){JSONObject turn=items.getJSONObject(j);String id=turn.getString("id");turns.remove(id);turns.put(id,turn);}}
                     // Stored content fills the cache; the latest live status always wins.
                     JSONArray liveTurns=live.optJSONArray("turns");if(live.optBoolean("ready")&&liveTurns!=null)for(int j=0;j<liveTurns.length();j++){JSONObject current=liveTurns.getJSONObject(j),cached=turns.get(current.optString("id"));if(cached!=null){cached=copyFields(cached);for(String field:new String[]{"status","failureReason","startedAtMs"})if(current.has(field))cached.put(field,current.get(field));turns.put(current.optString("id"),cached);}}
                     while(turns.size()>50)turns.remove(turns.keySet().iterator().next());row=copyFields(history).put("turns",new JSONArray(turns.values()));
-                    if(live.optBoolean("ready"))for(String field:new String[]{"ready","writable","activeTurnId","approvals","questions","queueSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity"})if(live.has(field))row.put(field,live.get(field));
+                    if(live.optBoolean("ready")||live.has("syncStatus"))for(String field:new String[]{"syncStatus","desktopActivity","canFork","ready","writable","activeTurnId","approvals","questions","queueSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity"})if(live.has(field))row.put(field,live.get(field));
                 }
                 row.put("historyUpdatedAt",history.optLong("historyUpdatedAt"));}
             after.put(row);
@@ -92,7 +118,7 @@ final class MobileState {
         return true;
     }
     static String activeTurnId(JSONObject thread) {
-        if (thread == null || !thread.optBoolean("ready")) return "";
+        if (thread == null || !thread.optBoolean("ready") || thread.optBoolean("metadataOnly")) return "";
         if (thread.has("activeTurnId")) {
             Object id = thread.opt("activeTurnId");
             return id instanceof String && !"null".equals(id) ? (String) id : "";
@@ -104,33 +130,54 @@ final class MobileState {
     }
     static String unavailableReason(JSONObject state, JSONObject thread, boolean sending) {
         if (sending) return "正在提交，请稍候…";
-        if (state == null || !state.optBoolean("online")) return "连接中断，请检查 EasyTier 或重新连接";
-        if (thread == null) return "正在加载所选聊天，请稍候";
+        if (state == null || !state.optBoolean("online")) return "连接中断，草稿已保留";
+        if (thread == null || thread.optBoolean("metadataOnly") || !state.optString("selectedThreadId").isEmpty()
+            && !state.optString("selectedThreadId").equals(thread.optString("id"))) return "正在加载所选会话";
+        switch (thread.optString("syncStatus")) {
+            case "desktopBusy": return "电脑正在处理 · 完成后可发送";
+            case "historyOnly": return "仅可查看历史 · 原会话写入状态未知";
+            case "unavailable": return "暂时无法读取电脑会话";
+            case "syncing": return "正在同步最新消息";
+        }
         if (!thread.optBoolean("ready")) return "聊天历史可读，请先在电脑打开该聊天，或点击重新同步";
         if (!thread.optBoolean("writable", true)) return "此聊天仅允许读取，需要在电脑授权后发送";
         return "";
     }
-    private static JSONObject copyFields(JSONObject source) throws Exception {
+    static JSONObject copyFields(JSONObject source) throws Exception {
         JSONObject result=new JSONObject();java.util.Iterator<String> keys=source.keys();
         while(keys.hasNext()){String key=keys.next();result.put(key,source.get(key));}return result;
     }
     static JSONObject merge(JSONObject previous, JSONObject incoming) throws Exception {
-        if(incoming!=null&&"delta".equals(incoming.optString("sync"))&&(previous==null||incoming.optLong("baseVersion",-1)!=previous.optLong("version",-2)))throw new Exception("增量同步基线已变化，需要完整同步");
+        if(incoming!=null&&!canApplyDelta(previous,incoming))throw new Exception("增量同步基线已变化，需要完整同步");
         LinkedHashMap<String, JSONObject> threads = new LinkedHashMap<>();
         for (JSONObject source : new JSONObject[] { previous, incoming }) {
             JSONArray values = source == null ? null : source.optJSONArray("threads");
             if (values == null) continue;
             for (int i = 0; i < values.length(); i++) {
                 JSONObject thread = copyFields(values.getJSONObject(i));
-                if (source == previous) thread.put("ready", false).put("approvals", new JSONArray()).put("questions", new JSONArray());
+                if (source == previous) {
+                    // Cached turns are immutable. Do not deep-copy every chat for
+                    // each token, or re-expose stale controls after reconnection.
+                    thread.put("ready", false).put("activeTurnId", "").put("approvals", new JSONArray()).put("questions", new JSONArray());
+                    thread.remove("desktopActivity"); thread.remove("syncStatus"); thread.remove("canFork");
+                    threads.put(thread.getString("id"), thread);
+                    continue;
+                }
                 String id = thread.getString("id"); JSONObject old = threads.get(id);
+                if (old != null && !thread.optBoolean("historyReady", true) && !thread.optBoolean("ready")
+                    && thread.optJSONArray("turns") != null && thread.optJSONArray("turns").length() == 0) {
+                    // Initial /select can arrive before the server has read the history.
+                    thread.put("turns", old.optJSONArray("turns"));
+                    threads.put(id, thread);
+                    continue;
+                }
                 LinkedHashMap<String, JSONObject> turns = new LinkedHashMap<>();
                 for (JSONObject version : new JSONObject[] { old, thread }) {
                     JSONArray entries = version == null ? null : version.optJSONArray("turns"); if (entries == null) continue;
                     for (int j = 0; j < entries.length(); j++) {
-                        JSONObject next = copyFields(entries.getJSONObject(j)); String key = next.getString("id");
+                        JSONObject next = version == old ? entries.getJSONObject(j) : copyFields(entries.getJSONObject(j)); String key = next.getString("id");
                         JSONObject prior = turns.get(key);
-                        if (prior != null) {
+                        if (prior != null && !next.optBoolean("previewOnly")) {
                             if (next.optString("input").isEmpty()) next.put("input", prior.optString("input"));
                             if (next.optJSONArray("agentMessages") == null || next.getJSONArray("agentMessages").length() == 0) next.put("agentMessages", prior.optJSONArray("agentMessages"));
                             if (next.optJSONArray("timeline") == null || next.getJSONArray("timeline").length() == 0) next.put("timeline", prior.optJSONArray("timeline"));
@@ -155,9 +202,16 @@ final class MobileState {
         return result;
     }
     static JSONObject offline(JSONObject value) throws Exception {
-        JSONObject result = new JSONObject(value.toString()); result.put("online", false);
-        JSONArray threads = result.optJSONArray("threads");
-        if (threads != null) for (int i = 0; i < threads.length(); i++) threads.getJSONObject(i).put("ready", false).put("approvals", new JSONArray()).put("questions", new JSONArray());
+        // Copy the envelopes only; immutable message bodies may span many MB.
+        JSONObject result = copyFields(value).put("online", false);
+        JSONArray threads = value.optJSONArray("threads"), cleared = new JSONArray();
+        if (threads != null) result.put("threads", cleared);
+        if (threads != null) for (int i = 0; i < threads.length(); i++) {
+            JSONObject row = copyFields(threads.getJSONObject(i));
+            cleared.put(row);
+            row.put("ready", false).put("activeTurnId", "").put("approvals", new JSONArray()).put("questions", new JSONArray());
+            row.remove("desktopActivity"); row.remove("syncStatus"); row.remove("canFork");
+        }
         return result;
     }
     static JSONArray alerts(JSONObject previous, JSONObject current) throws Exception {
@@ -168,7 +222,7 @@ final class MobileState {
             JSONArray turns = before.getJSONObject(i).optJSONArray("turns"); if (turns == null) continue;
             JSONObject thread = before.getJSONObject(i); long latest = 0;
             for (int j = 0; j < turns.length(); j++) { JSONObject turn = turns.getJSONObject(j); statuses.put(thread.getString("id") + ":" + turn.getString("id"), turn.optString("status")); latest = Math.max(latest, turn.optLong("startedAtMs")); }
-            if (previous.optBoolean("online") && thread.optBoolean("ready") && thread.optBoolean("historyReady")) liveBaselines.put(thread.getString("id"), latest);
+            if (previous.optBoolean("online") && (thread.optBoolean("ready") || thread.has("desktopActivity")) && thread.optBoolean("historyReady")) liveBaselines.put(thread.getString("id"), latest);
         }
         JSONArray result = new JSONArray(), threads = current.optJSONArray("threads");
         if (threads == null) return result;

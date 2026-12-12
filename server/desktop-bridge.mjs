@@ -7,12 +7,14 @@ import { randomUUID } from 'node:crypto';
 export class DesktopBridge extends EventEmitter {
   constructor(threads, { clientFactory = options => new DesktopIpcClient(options), fallbackClientFactory, historyReader,backgroundHistoryReader=historyReader, allowSelectedChats = false,chatCreator } = {}) {
     super();
-    this.entries = new Map(threads.map(thread => [thread.id, { ...thread, writable: true, history: [], store: new ThreadState(), ready: false, consumed: new Set() }]));
+    this.entries = new Map(threads.map(thread => [thread.id, this.makeEntry(thread, true)]));
     this.historyReader = historyReader;
     this.backgroundHistoryReader=backgroundHistoryReader;
     this.allowSelectedChats = allowSelectedChats;
     this.chatCreator=chatCreator;
+    this.pendingCreations = 0;
     this.catalogRows = threads;
+    this.configuredIds = new Set(threads.map(row => row.id));
     this.clientFactory = clientFactory;
     this.fallbackClientFactory = fallbackClientFactory;
     this.generation = 0;
@@ -54,16 +56,18 @@ export class DesktopBridge extends EventEmitter {
     for (const entry of this.entries.values()) {
       if (entry.writable && !options.controlThreadIds.includes(entry.id)) client.enableThreadControl?.(entry.id);
     }
-    client.on('savedState', ({ conversationId, turns, cwd, ready, revision }) => {
+    client.on('savedState', ({ conversationId, turns, cwd, ready, revision, syncStatus, desktopActivity }) => {
       const entry = this.entries.get(conversationId);
       if (!entry || generation !== this.generation) return;
       entry.history = turns;
+      entry.desktopActivity = desktopActivity;
+      entry.syncStatus = syncStatus ?? (ready ? 'ready' : 'desktopBusy');
       entry.historyReady = true;
       entry.historyError = false;
       entry.ready = ready;
       entry.store.apply({
         type: 'snapshot', revision,
-        conversationState: { id: conversationId, cwd, threadRuntimeStatus: { type: ready ? 'idle' : 'active' } },
+        conversationState: { id: conversationId, cwd, threadRuntimeStatus: { type: ready ? 'idle' : entry.syncStatus === 'desktopBusy' ? 'active' : 'unavailable' } },
       });
       this.emit('changed');
     });
@@ -71,6 +75,8 @@ export class DesktopBridge extends EventEmitter {
       const entry = this.entries.get(conversationId);
       if (!entry || generation !== this.generation) return;
       entry.ready = false;
+      entry.syncStatus = 'unavailable';
+      entry.desktopActivity = undefined;
       this.emit('changed');
     });
     client.on('queuedMessages',({conversationId,messages})=>{if(generation!==this.generation)return;const entry=this.entries.get(conversationId);if(!entry)return;entry.nativeQueue=messages;entry.queueEpoch=(entry.queueEpoch||0)+1;this.emit('changed');});
@@ -78,7 +84,7 @@ export class DesktopBridge extends EventEmitter {
       if (generation !== this.generation) return;
       const entry = this.entries.get(conversationId);
       if (!entry) return;
-      try { entry.store.apply(change); entry.ready = true; this.emit('changed'); }
+      try { entry.store.apply(change); entry.ready = true; entry.syncStatus = 'ready'; entry.desktopActivity = undefined; this.emit('changed'); }
       catch { this.repairEntry(entry, generation); }
     });
     client.on('disconnected', () => {
@@ -93,27 +99,77 @@ export class DesktopBridge extends EventEmitter {
     });
     await Promise.allSettled([...this.entries.values()].map(entry => this.hydrate(entry, generation)));
   }
-  async catalog() {
-    if (this.historyReader && (!this.catalogAt || Date.now() - this.catalogAt > 15000)) {
-      try { this.catalogRows = await this.historyReader.list(); this.catalogAt = Date.now(); } catch { /* Keep known chats available. */ }
+  async catalog({ force = false } = {}) {
+    if (this.historyReader && (force || !this.catalogAt || Date.now() - this.catalogAt > 15000)) {
+      // A phone can refresh the drawer while several history reads are pending.
+      // Share a single desktop enumeration instead of racing multiple pages.
+      this.catalogRequest ??= this.historyReader.list().then(rows => {
+        this.catalogRows = rows;
+        this.catalogAt = Date.now();
+      }).finally(() => { this.catalogRequest = null; });
+      try { await this.catalogRequest; }
+      catch { if (force) throw Error('电脑会话列表刷新失败，请稍后重试'); }
     }
     const rows = new Map(this.catalogRows.map(row => [row.id, row]));
-    for (const entry of this.entries.values()) {if(entry.autoName&&rows.get(entry.id)?.name)entry.name=rows.get(entry.id).name;rows.set(entry.id, { ...rows.get(entry.id), id: entry.id, name: entry.name });}
+    for (const entry of this.entries.values()) {
+      const row = rows.get(entry.id);
+      if (row?.name && !this.configuredIds.has(entry.id)) entry.name = row.name;
+      rows.set(entry.id, { ...row, id: entry.id, name: entry.name || row?.name });
+    }
     return [...rows.values()];
   }
   async usage() {
     return this.historyReader?.usage ? this.historyReader.usage() : {available:false,primary:null,secondary:null,updatedAt:null,stale:true};
   }
-  async createThread({baseThreadId,name}){
-    if(!this.allowSelectedChats||!this.chatCreator)throw Error('请先在电脑允许手机选择和新建会话');
-    const base=(await this.catalog()).find(row=>row.id===baseThreadId);if(!base)throw Error('请先选择一个已有会话作为新会话的项目');
-    const cwd=this.entries.get(baseThreadId)?.store.state?.cwd||this.historyReader?.threadDirectories?.get(baseThreadId);if(!cwd)throw Error('当前会话工作目录未就绪，请选择其他项目');
-    const title=typeof name==='string'?name.trim().slice(0,80):'';
-    const created=await this.chatCreator.create({cwd,name:title,model:this.entries.get(baseThreadId)?.store.state?.latestModel});
-    const row={id:created.id,name:created.name,groupId:base.groupId==='pinned'?'chats':base.groupId,groupName:base.groupId==='pinned'?'其他会话':base.groupName,groupOrder:base.groupOrder,updatedAt:Date.now()/1000};
-    this.catalogRows.push(row);this.entries.set(created.id,{...row,autoName:!title,writable:true,history:[],store:new ThreadState(),ready:false,consumed:new Set()});this.client?.enableThreadControl(created.id);this.catalogAt=0;this.emit('changed');
-    try{await this.chatCreator.show(created.id);}catch{/* Keep the created chat; never create a duplicate because opening the window failed. */}
-    await this.openThread(created.id);return {id:created.id,name:created.name};
+  async createThread({ baseThreadId, name, fork = false }) {
+    if (!this.allowSelectedChats || !this.chatCreator) throw Error('请先在电脑允许手机选择和新建会话');
+    const base = (await this.catalog()).find(row => row.id === baseThreadId);
+    if (!base) throw Error('请先选择一个已有会话作为新会话的项目');
+    const entry = this.entries.get(baseThreadId);
+    if (fork && (!this.client?.isAppServer || !entry?.writable || !entry.historyReady ||
+      !['ready', 'historyOnly'].includes(entry.syncStatus) || activeTurn(entry.store.state) || this.client.runs?.has(baseThreadId))) {
+      throw Error('请等待原会话同步或执行完成后再新建分支');
+    }
+    const cwd = entry?.store.state?.cwd || this.historyReader?.threadDirectories?.get(baseThreadId);
+    if (!cwd) throw Error('当前会话工作目录未就绪，请选择其他项目');
+    const title = (fork ? '手机分支 · ' + base.name : typeof name === 'string' ? name.trim() : '').slice(0, 80);
+    this.reserveSlot();
+    // Keep this slot reserved while the creator is waiting on the desktop.
+    // Another phone may select or create a chat before that RPC finishes.
+    this.pendingCreations++;
+    let created;
+    try {
+      created = await this.chatCreator.create({ cwd, name: title, model: entry?.store.state?.latestModel,
+        ...(fork ? { forkFrom: baseThreadId } : {}) });
+    } finally {
+      this.pendingCreations--;
+    }
+    const pinned = base.groupId === 'pinned';
+    const row = { id: created.id, name: created.name, groupId: pinned ? 'chats' : base.groupId,
+      groupName: pinned ? '其他会话' : base.groupName, groupOrder: base.groupOrder, updatedAt: Date.now() / 1000 };
+    this.catalogRows.push(row);
+    this.entries.set(created.id, this.makeEntry(row, true));
+    this.client?.enableThreadControl(created.id);
+    this.catalogAt = 0;
+    this.emit('changed');
+    // Opening the desktop window acquires the only writer, making the very
+    // first mobile send fail. Native IPC, unlike standalone app-server, needs it.
+    if (!this.client?.isAppServer) {
+      try { await this.chatCreator.show(created.id); } catch { /* Already created; do not duplicate. */ }
+    }
+    await this.openThread(created.id);
+    return { id: created.id, name: created.name };
+  }
+  reserveSlot() {
+    if (this.entries.size + this.pendingCreations >= 24) {
+      const idle = [...this.entries.values()].find(entry => !this.configuredIds.has(entry.id) &&
+        !activeTurn(entry.store.state) && !this.client?.runs?.has(entry.id) && !entry.loadingGeneration);
+      if(!idle)throw Error('多个聊天正在加载，请稍后再切换');
+      this.client?.unfollowThread?.(idle.id);this.entries.delete(idle.id);clearTimeout(idle.repairTimer);
+    }
+  }
+  makeEntry(row, writable) {
+    return { ...row, writable, history: [], store: new ThreadState(), ready: false, consumed: new Set() };
   }
   async history(threadId) {
     const row=(await this.catalog()).find(row=>row.id===threadId);
@@ -124,18 +180,19 @@ export class DesktopBridge extends EventEmitter {
   }
   async openThread(id) {
     if (this.entries.has(id)) {
-      const entry = this.entries.get(id); entry.historyReady = false;
+      // Unchanged saved snapshots do not emit another event. Keep the good
+      // history visible and marked ready while followThread checks for updates.
+      const entry = this.entries.get(id);
       this.entries.delete(id);this.entries.set(id,entry);
       void this.hydrate(entry, this.generation); return;
     }
-    const row = (await this.catalog()).find(row => row.id === id);
+    let row = (await this.catalog()).find(row => row.id === id);
+    if (!row && this.historyReader) row = (await this.catalog({ force: true })).find(row => row.id === id);
     if (!row) {const error=Error('聊天已不存在于本机列表中');error.code='THREAD_NOT_FOUND';throw error;}
-    if (this.entries.size >= 24) {
-      const idle=[...this.entries.values()].find(entry=>!activeTurn(entry.store.state)&&!entry.loadingGeneration);
-      if(!idle)throw Error('多个聊天正在加载，请稍后再切换');
-      this.client?.unfollowThread?.(idle.id);this.entries.delete(idle.id);clearTimeout(idle.repairTimer);
-    }
-    const entry = { ...row, writable: this.allowSelectedChats, history: [], store: new ThreadState(), ready: false, consumed: new Set() };
+    // Another overlapping selection can finish while the catalog is loading.
+    if (this.entries.has(id)) return this.openThread(id);
+    this.reserveSlot();
+    const entry = this.makeEntry(row, this.allowSelectedChats);
     this.entries.set(id, entry);
     if (entry.writable) this.client?.enableThreadControl(id);
     this.emit('changed');
@@ -209,6 +266,10 @@ export class DesktopBridge extends EventEmitter {
         model: state?.latestThreadSettings?.model || state?.latestModel || entry.modelSettings?.model || '', reasoningEffort:state?.latestReasoningEffort || state?.latestThreadSettings?.effort || entry.modelSettings?.reasoningEffort || '',
         serviceTier:state?.latestThreadSettings?.serviceTier??entry.modelSettings?.serviceTier??'default',
         activity: entry.ready ? summary.activity : undefined,
+        syncStatus: entry.syncStatus,
+        desktopActivity: entry.ready ? undefined : entry.desktopActivity,
+        canFork: !!(this.allowSelectedChats && this.chatCreator && this.client?.isAppServer && entry.writable &&
+          entry.historyReady && !liveTurn && !this.client.runs?.has(entry.id) && ['ready', 'historyOnly'].includes(entry.syncStatus)),
         writable: !!entry.writable, historyReady: !!entry.historyReady,
         // Only the live owner can identify the current turn; cached history may
         // still contain an inProgress status captured before a disconnection.
@@ -280,9 +341,10 @@ export class DesktopBridge extends EventEmitter {
       await this.client.removeQueuedMessage(threadId,command.messageId,entry.owner);this.emit('changed');
     } else if (command.op === 'start') {
       if (active) throw new Error('聊天正在执行，请等待完成或使用追加指令');
-      await this.client.startTurn(threadId, command.text, { ownerId: entry.owner });
+      await this.client.startTurn(threadId, command.text, { ownerId: entry.owner, expectedLastTurnId: command.expectedLastTurnId });
     } else if (command.op === 'steer') {
       if (!active) throw new Error('没有正在执行的任务');
+      if (command.turnId && command.turnId !== active.turnId) throw Error('任务已变化，请核对后重新发送');
       await this.client.steerTurn(threadId, command.text, { ownerId: entry.owner, cwd: state.cwd });
     } else if (command.op === 'interrupt') {
       if (!active || command.turnId !== active.turnId) throw new Error('任务已变化，请刷新后重试');

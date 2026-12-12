@@ -32,7 +32,10 @@ final class AppUpdates {
     private String installed(){try{return activity.getPackageManager().getPackageInfo(activity.getPackageName(),0).versionName;}catch(Exception e){return "";}}
     private void ui(Runnable action){activity.runOnUiThread(()->{if(!closed&&!activity.isDestroyed())action.run();});}
     private void toast(String value){Toast.makeText(activity,value,Toast.LENGTH_LONG).show();}
-    void launch(){if(prompt!=null&&prompt.isShowing())return;prompted.clear();handler.removeCallbacks(startup);handler.postDelayed(startup,2200);}
+    // Local builds have a different application ID and signer. Never offer
+    // unrelated upstream APKs or request the install-sources permission.
+    private boolean localBuild(){ return activity.getPackageName().endsWith(".plus"); }
+    void launch(){if(localBuild())return;if(prompt!=null&&prompt.isShowing())return;prompted.clear();handler.removeCallbacks(startup);handler.postDelayed(startup,2200);}
     void resume(){if(!started){started=true;return;}if(skipResume){skipResume=false;return;}launch();}
     void external(){skipResume=true;}
     void navigationFailed(){skipResume=false;}
@@ -55,6 +58,12 @@ final class AppUpdates {
     }
     private void checkingUi(boolean busy){if(checkButton!=null){checkButton.setEnabled(!busy);checkButton.setAlpha(busy?.55f:1);checkButton.setText(busy?"正在检查…":"立即检查");}if(progress!=null)progress.setVisibility(busy?View.VISIBLE:View.GONE);}
     void open(){
+        if(localBuild()){
+            new AlertDialog.Builder(activity).setTitle("Codex LAN+ · "+installed())
+                .setMessage("这是本地独立安装版。更新时请使用同一台电脑签名的 LAN+ 安装包，旧版和配对不受影响。")
+                .setPositiveButton("知道了",null).show();
+            return;
+        }
         if(settings!=null&&settings.isShowing())return;UiPalette palette=UiPalette.of(activity);Dialog dialog=new Dialog(activity);settings=dialog;dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);LinearLayout page=column();page.setPadding(dp(16),dp(12),dp(16),dp(12));page.setBackgroundColor(palette.background);page.setFitsSystemWindows(true);
         page.setOnApplyWindowInsetsListener((view,insets)->{if(Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.ime());view.setPadding(dp(16)+bars.left,dp(8)+bars.top,dp(16)+bars.right,dp(12)+bars.bottom);}return insets;});
         LinearLayout bar=new LinearLayout(activity);bar.setGravity(Gravity.CENTER_VERTICAL);ImageButton back=new ImageButton(activity);back.setImageDrawable(new UiIcon("back",palette.foreground));back.setBackgroundColor(android.graphics.Color.TRANSPARENT);back.setContentDescription("返回");bar.addView(back,new LinearLayout.LayoutParams(dp(44),dp(48)));back.setOnClickListener(v->dialog.dismiss());TextView heading=text("检测更新",19);heading.setTypeface(null,android.graphics.Typeface.BOLD);bar.addView(heading);page.addView(bar);
@@ -67,6 +76,7 @@ final class AppUpdates {
         dialog.setContentView(page);dialog.setOnDismissListener(d->{if(settings==dialog){settings=null;status=null;versions=null;checkButton=null;progress=null;installPermissionState=null;}});dialog.show();if(dialog.getWindow()!=null){dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setLayout(-1,-1);}check(true);
     }
     void check(boolean manual){
+        if(localBuild())return;
         manualWanted|=manual;checkingUi(true);if(checking){if(manual&&status!=null)status.setText("正在检查…");return;}checking=true;if(status!=null)status.setText("正在检查 GitHub Release…");
         String current=installed();RemoteApi api=connection.get();
         worker.execute(()->{

@@ -545,4 +545,84 @@ public class MobileStateTest {
         after.getJSONArray("threads").getJSONObject(0).getJSONArray("turns").getJSONObject(0).put("startedAtMs", 500);
         assertEquals(0, MobileState.alerts(before, after).length());
     }
+
+    @Test public void aMissingOrMetadataOnlySelectionTriggersResubscription() throws Exception {
+        JSONObject snapshot = new JSONObject().put("threads", new JSONArray());
+        assertFalse(MobileState.needsSelection(snapshot, ""));
+        assertTrue(MobileState.needsSelection(snapshot, "wanted"));
+        JSONObject row = new JSONObject().put("id","wanted").put("ready",true).put("metadataOnly",true)
+                .put("activeTurnId","running");
+        snapshot.getJSONArray("threads").put(row);
+        assertTrue(MobileState.needsSelection(snapshot, "wanted"));
+        assertEquals("", MobileState.activeTurnId(row));
+        JSONObject state = new JSONObject().put("online", true).put("selectedThreadId","wanted");
+        assertEquals("none", MobileState.composerAction(state, row, false, "draft"));
+        row.put("metadataOnly",false);
+        assertFalse(MobileState.needsSelection(snapshot, "wanted"));
+        state.put("selectedThreadId","other");
+        assertEquals("none", MobileState.composerAction(state, row, false, "draft"));
+    }
+    @Test public void anUnavailableQueueIsNeverAdvertisedAsTheActiveMode() throws Exception {
+        JSONObject thread = new JSONObject().put("id","test").put("ready",true).put("activeTurnId","run");
+        String mode = MobileState.effectiveSendMode(thread,"queue");
+        assertEquals("steer",mode);
+        assertEquals("steer",MobileState.composerAction(new JSONObject().put("online",true),thread,false,"details",mode));
+        assertEquals("queue",MobileState.effectiveSendMode(thread.put("queueSupported",true),"queue"));
+    }
+    @Test public void desktopProgressDoesNotGrantControlAndIsClearedOffline() throws Exception {
+        JSONObject thread = new JSONObject().put("id","test").put("syncStatus","desktopBusy").put("ready",false)
+            .put("desktopActivity",new JSONObject().put("summary","visible")).put("activeTurnId","old");
+        JSONObject state = new JSONObject().put("online",true).put("threads",new JSONArray().put(thread));
+        assertEquals("none", MobileState.composerAction(state,thread,false,"next"));
+        assertEquals("",MobileState.activeTurnId(thread));
+        assertEquals(1,ChatRows.build(thread).size());
+        assertEquals("visible",ChatRows.build(thread).get(0).data.getString("summary"));
+        JSONObject offline = MobileState.findThread(MobileState.offline(state),"test");
+        assertFalse(offline.has("desktopActivity"));
+        assertFalse(offline.has("syncStatus"));
+    }
+    @Test public void emptyHandshakePreservesCachedBodyUntilAuthoritativeEmptyHistory() throws Exception {
+        JSONObject row = echoThread("saved");
+        JSONObject before = new JSONObject().put("version",5).put("threads",new JSONArray().put(row));
+        JSONObject next = new JSONObject().put("id","chat").put("ready",false).put("historyReady",false)
+            .put("turns",new JSONArray()).put("turnOrder",new JSONArray());
+        JSONObject wire = new JSONObject().put("version",6).put("threads",new JSONArray().put(next));
+        JSONObject loading = MobileState.merge(before, wire);
+        assertEquals("turn",MobileState.lastTurnId(MobileState.findThread(loading,"chat")));
+        next.put("historyReady",true);
+        assertEquals("",MobileState.lastTurnId(MobileState.findThread(MobileState.merge(loading,wire),"chat")));
+        assertEquals("turn",MobileState.lastTurnId(row));
+        assertFalse(MobileState.canApplyDelta(before,wire.put("sync","delta").put("baseVersion",4)));
+        assertTrue(MobileState.canApplyDelta(before,wire.put("baseVersion",5)));
+    }
+    @Test public void drawerDoesNotSerializeBodiesOrResurrectOldNames() throws Exception {
+        JSONObject before = new JSONObject().put("catalog", new JSONArray().put(new JSONObject().put("id","chat").put("name","renamed")))
+            .put("threads",new JSONArray().put(echoThread("a").put("name","stale").put("ready",true)));
+        JSONObject row=ChatCatalog.rows(before).get(0);
+        assertEquals("renamed",row.getString("name"));assertTrue(row.getBoolean("ready"));assertFalse(row.has("turns"));
+    }
+    @Test public void anOversizedTurnPreviewReplacesStaleContentWithoutDroppingTheLastId() throws Exception {
+        JSONObject previous = new JSONObject().put("threads", new JSONArray().put(echoThread("old")));
+        JSONObject preview = new JSONObject().put("id","turn").put("previewOnly",true)
+            .put("agentMessages",new JSONArray().put("recent text"));
+        JSONObject row = new JSONObject().put("id","chat").put("historyLimited",true)
+            .put("turns",new JSONArray().put(preview)).put("turnOrder",new JSONArray().put("turn"));
+        JSONObject next = MobileState.merge(previous,new JSONObject().put("threads",new JSONArray().put(row)));
+        JSONObject chat = MobileState.findThread(next,"chat");
+        assertEquals("turn",MobileState.lastTurnId(chat));
+        assertEquals("notice",ChatRows.build(chat).get(0).type);
+        assertEquals("recent text",ChatRows.build(chat).get(1).data.getString("text"));
+        assertFalse(chat.toString().contains("same"));
+    }
+    @Test public void aDesktopCompletionHasOneAlertWithoutGrantingLiveControls() throws Exception {
+        JSONObject before = state("inProgress", "", true);
+        JSONObject source = before.getJSONArray("threads").getJSONObject(0);
+        source.put("ready",false).put("desktopActivity",new JSONObject()).put("syncStatus","desktopBusy");
+        JSONObject after = state("completed", "", true);
+        assertEquals("",MobileState.activeTurnId(source));
+        assertEquals(1,MobileState.alerts(before,after).length());
+        assertEquals(0,MobileState.alerts(after,after).length());
+        MobileState.offline(before);
+        assertTrue(source.has("desktopActivity"));
+    }
 }
