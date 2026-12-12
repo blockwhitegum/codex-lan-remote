@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto';
-export function prioritizeThreads(threads,selectedId){
-  const id=selectedId||threads[0]?.id;return [...threads].sort((a,b)=>(b.id===id?1:0)-(a.id===id?1:0)).map(thread=>thread.id===id?{...thread,metadataOnly:false}:{...thread,metadataOnly:true,turns:(thread.turns||[]).slice(-1).map(({id,status,startedAtMs,failureReason})=>({id,status,startedAtMs,failureReason}))});
+export function prioritizeThreads(threads, selectedId) {
+  const selected = selectedId || threads[0]?.id;
+  return [...threads].sort((a, b) => Number(b.id === selected) - Number(a.id === selected)).map(thread => {
+    if (thread.id === selected) return { ...thread, metadataOnly: false };
+    // A queued draft is also private message content, even when the current
+    // queue read has failed or the thread is temporarily unavailable.
+    return { ...thread, metadataOnly: true, canQueueDesktop: false, queuedMessages: [],
+      turns: (thread.turns || []).slice(-1).map(({ id, status, startedAtMs, failureReason }) =>
+        ({ id, status, startedAtMs, failureReason })) };
+  });
 }
 
 // Android caps a decoded HTTP response at 8 MiB. Budget the transcript in

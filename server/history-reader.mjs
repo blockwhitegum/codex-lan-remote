@@ -1,7 +1,7 @@
 // Separate read-only app-server for persisted metadata/history. Never resumes a thread.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { turnTimeline, turnInput } from './turn-timeline.mjs';
+import { turnTimeline, turnInput, userText } from './turn-timeline.mjs';
 import { accountUsage } from './account-usage.mjs';
 import { desktopSidebar, groupThreads, PINNED_SECTION_ID } from './sidebar.mjs';
 import { resolveDesktopBinary } from './desktop-binary.mjs';
@@ -43,7 +43,7 @@ export class HistoryReader {
     this.initialized = true;
   }
   request(method, params) {
-    if (!['initialize', 'thread/list', 'thread/read', 'thread/turns/list', 'model/list', 'account/rateLimits/read'].includes(method)) throw Error('历史客户端禁止该操作');
+    if (!['initialize', 'thread/list', 'thread/read', 'thread/turns/list', 'thread/queue/list', 'model/list', 'account/rateLimits/read'].includes(method)) throw Error('历史客户端禁止该操作');
     return new Promise((resolve, reject) => {
       const id = ++this.sequence;
       const timer = setTimeout(() => { this.pending.delete(id); reject(Error('历史读取超时')); }, 15000);
@@ -65,6 +65,17 @@ export class HistoryReader {
     const sidebar=await this.sidebarReader();
     try{const pinned=[];let cursor;const seen=new Set();do{const page=await this.request('thread/list',{limit:100,sectionId:PINNED_SECTION_ID,sortKey:'section_position',...(cursor?{cursor}:{})});pinned.push(...(page.data||[]).map(row=>row.id));cursor=page.nextCursor;if(cursor&&seen.has(cursor))throw Error('置顶分页游标重复');if(cursor)seen.add(cursor);}while(cursor);sidebar._desktopPinnedIds=pinned;}catch{ /* Older desktop versions retain legacy pin order. */ }
     return groupThreads([...new Map(threads.map(row=>[row.id,row])).values()], sidebar);
+  }
+  // This accessor has no mutation methods. Expose only plain-text messages
+  // submitted by this type of gateway, not unrelated desktop queue contents.
+  async desktopQueue(threadId) {
+    await this.connect();
+    const { data, nextCursor } = await this.request('thread/queue/list', { threadId, limit: 100 });
+    if (!Array.isArray(data)) throw Error('无法读取原会话队列');
+    const mobile = /^lan-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const messages = data.filter(row => typeof row?.id === 'string' && row.id && mobile.test(row.clientUserMessageId))
+      .map(row => ({ id: row.id, prompt: userText(row.input).slice(0, 16000) }));
+    return { messages, full: !!nextCursor || data.length >= 100 || messages.length >= 20 };
   }
   async queuedMessages(threadId){
     const sidebar=await this.sidebarReader();const rows=sidebar['queued-follow-ups']?.[threadId];return Array.isArray(rows)?rows:[];

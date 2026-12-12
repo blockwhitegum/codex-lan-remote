@@ -258,3 +258,23 @@ test('legacy phones with a lost subscription are asked to re-select instead of p
   assert.equal(fresh.data.sync,'full');
   assert.equal(fresh.data.threads[0].id,'allowed-chat');
 });
+
+test('a desktop queue submission keeps one receipt across concurrent retries and lost acknowledgments', async t => {
+  const f = await fixture(t), token = await f.pair();
+  const headers = {authorization: `Bearer ${token}`, 'idempotency-key':'desktop-queue-00001'};
+  const command = {threadId:'allowed-chat', op:'queue', text:'next', queueTarget:'desktop', expectedLastTurnId:'last'};
+  f.bridge.command = async (id, payload) => {
+    assert.deepEqual(payload, command);
+    if (++f.bridge.count > 1) throw Error('lost receipt');
+    return {accepted:true, queued:true, messageId:'q'};
+  };
+  const submit = () => f.request('POST', '/v1/command', command, headers);
+  const [a, b] = await Promise.all([submit(), submit()]);
+  assert.equal(a.status, 200);
+  assert.deepEqual(a, b);
+  assert.equal(a.data.messageId, 'q');
+  headers['idempotency-key'] = 'desktop-queue-00002';
+  assert.equal((await submit()).status, 409);
+  assert.equal((await submit()).status, 409);
+  assert.equal(f.bridge.count, 2);
+});

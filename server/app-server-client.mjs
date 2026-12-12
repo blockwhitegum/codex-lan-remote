@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { spawn, execFile } from 'node:child_process';
 import { open, stat } from 'node:fs/promises';
@@ -136,7 +136,7 @@ class AppServerRun extends EventEmitter {
           const writerHeld = pending.method === 'thread/resume'
             && /already has (an active|a live local) writer/i.test(row.error.message || '');
           pending.reject(writerHeld
-            ? Object.assign(Error('桌面仍占用这个聊天。可在手机新建分支继续，或待桌面释放后重试'), { code: 'WRITER_HELD' })
+            ? Object.assign(Error('桌面仍占用这个聊天，请选择原会话排队、等待释放或新建分支'), { code: 'WRITER_HELD' })
             : Error('Codex App Server 未接受 ' + pending.method + ' 请求，请检查电脑端的模型配置和权限'));
         } else {
           pending.resolve(row.result);
@@ -204,9 +204,12 @@ export class AppServerClient extends EventEmitter {
   isAppServer = true;
   initialized = false;
 
-  constructor({ binary, reader, controlThreadIds, resolveBinary = resolveDesktopBinary }) {
+  constructor({ binary, reader, controlThreadIds, resolveBinary = resolveDesktopBinary,
+    queueClient = binary => new AppServerRun(binary) }) {
     super();
     this.resolveBinary = resolveBinary;
+    this.queueClient = queueClient;
+    this.queueWrites = new Map();
     this.binary = binary;
     this.reader = reader;
     this.controlThreadIds = new Set(controlThreadIds);
@@ -240,7 +243,9 @@ export class AppServerClient extends EventEmitter {
 
   async followThread(id) {
     if (!this.watched.has(id)) this.watched.set(id, {});
-    await this.refresh(id, this.watched.get(id));
+    const entry = this.watched.get(id);
+    entry.queueCheckedAt = 0;
+    await this.refresh(id, entry);
   }
 
   unfollowThread(id) {
@@ -262,6 +267,93 @@ export class AppServerClient extends EventEmitter {
     // legacy rollout path no longer exists. Never infer write access from that.
     if (allowHistoryOnly && thread) return { thread };
     throw Error('无法确认本地会话状态，请先重新同步');
+  }
+
+  async refreshQueue(id, entry, force = false) {
+    if (!this.initialized || !this.reader.desktopQueue || !this.controlThreadIds.has(id) ||
+      this.watched.get(id) !== entry || this.runs.has(id)) return;
+    // Queue state is independent of rollout changes (including a phone reconnect).
+    if (!force && !entry.queueMessages?.length && !entry.busy && Date.now() - entry.queueCheckedAt < 30000) return;
+    entry.queueCheckedAt = Date.now();
+    const sequence = entry.queueVersion = (entry.queueVersion || 0) + 1;
+    let queue;
+    try { queue = await this.reader.desktopQueue(id); }
+    catch { /* Older versions can still synchronize and start ordinary turns. */ }
+    if (this.watched.get(id) !== entry || this.runs.has(id) || sequence !== entry.queueVersion) return;
+    this.publishQueue(id, entry, Array.isArray(queue?.messages), queue?.messages ?? entry.queueMessages ?? []);
+  }
+
+  publishQueue(id, entry, available, messages) {
+    if (this.watched.get(id) !== entry) return;
+    if (entry.queueAvailable === available && JSON.stringify(entry.queueMessages) === JSON.stringify(messages)) return;
+    entry.queueAvailable = available;
+    entry.queueMessages = messages;
+    this.emit('desktopQueue', { conversationId: id, available, messages });
+  }
+
+  // Append to the supported persistent queue, never take over the desktop's
+  // turn. In particular do NOT resume, start, steer or retry on a lost receipt.
+  async changeDesktopQueue(id, command) {
+    const entry = this.watched.get(id);
+    if (!this.initialized || !this.controlThreadIds.has(id) || !entry?.queueAvailable || !entry.queueVerified || this.runs.has(id)) {
+      throw Error('此会话暂不支持原会话排队，请重新同步');
+    }
+    if (this.queueWrites.has(id)) throw Error('正在更新队列，请稍后再试');
+    const add = command.op === 'queue';
+    if (!add && command.op !== 'queue-remove') throw Error('无效的排队操作');
+    if (add && (typeof command.text !== 'string' || !command.text.trim() || command.text.length > 16000)) throw Error('消息应为 1–16000 字符');
+    this.queueWrites.set(id, null);
+    let rpc, awaitingReceipt = false;
+    try {
+      const binary = await this.resolveBinary(this.binary);
+      if (!this.initialized) throw Error('手机连接已停止');
+      rpc = this.queueClient(binary);
+      this.queueWrites.set(id, rpc);
+      await rpc.connect();
+      const queue = await this.reader.desktopQueue(id);
+      if (add) {
+        if (queue.full) throw Error('原会话队列已满，请等待或移出部分消息');
+        const { thread, info } = await this.readSaved(id);
+        const lifecycle = await savedLifecycle(thread.path, info.size);
+        const last = await this.reader.latestSavedTurnId(id) || '';
+        if (command.expectedLastTurnId !== last || (lifecycle?.type === 'task_started' && lifecycle.turnId && lifecycle.turnId !== last)) {
+          throw Error('原会话已有新消息，请同步核对后再排队');
+        }
+      } else if (!queue.messages.some(message => message.id === command.messageId)) {
+        throw Error('消息已开始执行或已移出队列，请同步核对');
+      }
+      if (!this.initialized || this.watched.get(id) !== entry || this.runs.has(id) || !entry.queueVerified || !entry.queueAvailable) {
+        throw Error('会话状态已变化，请同步核对');
+      }
+      awaitingReceipt = true;
+      if (!add) {
+        const result = await rpc.request('thread/queue/delete', { threadId: id, queuedSubmissionId: command.messageId });
+        awaitingReceipt = false;
+        if (result?.deleted !== true) throw Error('消息未移出，可能已经开始执行');
+        entry.queueVersion++;
+        this.publishQueue(id, entry, true, queue.messages.filter(item => item.id !== command.messageId));
+        return { accepted: true };
+      }
+      const clientUserMessageId = 'lan-' + randomUUID();
+      const result = await rpc.request('thread/queue/add', {
+        threadId: id, clientUserMessageId, input: input(command.text),
+      });
+      const queuedSubmission = result?.queuedSubmission;
+      if (!queuedSubmission?.id || queuedSubmission.clientUserMessageId !== clientUserMessageId) throw Error('排队回执不完整');
+      awaitingReceipt = false;
+      // Publish the acknowledged draft before releasing the command lock. A
+      // subsequent normal send must not jump ahead of a slow list refresh.
+      entry.queueVersion++;
+      this.publishQueue(id, entry, true, [...queue.messages, { id: queuedSubmission.id, prompt: command.text }]);
+      return { accepted: true, queued: true, messageId: queuedSubmission.id };
+    } catch (error) {
+      if (awaitingReceipt) throw Error('未收到完整的队列回执，请先同步核对队列和对话，避免重复提交');
+      throw error;
+    } finally {
+      rpc?.close();
+      this.queueWrites.delete(id);
+      void this.refreshQueue(id, entry, true);
+    }
   }
 
   async refresh(id, entry) {
@@ -291,19 +383,26 @@ export class AppServerClient extends EventEmitter {
         entry.key = digest;
       } else entry.key = changing ? undefined : key;
       entry.active = active;
+      entry.busy = busy;
       entry.failed = false;
+      // A queue/list response alone does not verify the selected turn. Never
+      // permit an older history window to target a newly started task.
+      entry.queueVerified = verified && (syncStatus === 'ready' || (busy && !!turns.at(-1)?.id &&
+        (!progress.turnId || progress.turnId === turns.at(-1).id)));
       this.emit('savedState', { conversationId: id, turns, cwd: thread.cwd, ready: syncStatus === 'ready',
-        syncStatus, desktopActivity: busy ? { label: '电脑正在处理 · 已保存的进度', summary: progress.summary || '' } : undefined,
+        queueVerified: entry.queueVerified, syncStatus, desktopActivity: busy ? { label: '电脑正在处理 · 已保存的进度', summary: progress.summary || '' } : undefined,
         revision: ++this.revision });
     } catch (error) {
       entry.key = undefined;
       if (!entry.failed && this.watched.get(id) === entry && !this.runs.has(id)) {
         entry.failed = true;
+        entry.queueVerified = false;
         this.emit('savedStateUnavailable', id);
       }
       throw error;
     } finally {
       entry.loading = false;
+      if (!entry.failed) await this.refreshQueue(id, entry);
     }
   }
 
@@ -384,7 +483,7 @@ export class AppServerClient extends EventEmitter {
 
   async startTurn(id, text, { expectedLastTurnId } = {}) {
     if (!this.initialized || !this.controlThreadIds.has(id)) throw Error('此聊天未授权续发');
-    if (this.runs.has(id)) throw Error('这一轮尚未结束，请稍后重试');
+    if (this.runs.has(id) || this.queueWrites.has(id)) throw Error('这一轮尚未结束，请稍后重试');
     if (this.runs.size >= 3) throw Error('当前有多个手机任务正在运行，请稍后重试');
 
     const run = { id, items: new Map(), approvals: new Map(), startedAt: Date.now() };
@@ -514,6 +613,7 @@ export class AppServerClient extends EventEmitter {
     this.initialized = false;
     clearInterval(this.timer);
     this.watched.clear();
+    for (const rpc of this.queueWrites.values()) rpc?.close();
     for (const run of this.runs.values()) run.rpc?.close();
   }
 }

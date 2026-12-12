@@ -465,17 +465,46 @@ public final class MainActivity extends Activity {
         });
     }
     private void submit(String operation) {
+        boolean desktopQueue = "queue".equals(operation) && MobileState.desktopQueueMode(currentState, currentThread);
         String blocked = MobileState.unavailableReason(currentState, currentThread, isSending());
         if (!blocked.isEmpty()) { toast(blocked); return; }
         String value = composer.getText().toString();
         if (value.trim().isEmpty()) { toast("请先输入消息"); return; }
         if (value.length() > 16000) { toast("请将消息缩短到 16000 个字符以内"); return; }
+        if (desktopQueue) {
+            confirmDesktopQueue(selectedThreadId, value, MobileState.lastTurnId(currentThread), false);
+            return;
+        }
         try {
             JSONObject request = new JSONObject().put("op", operation).put("text", value);
             if ("start".equals(operation)) request.put("expectedLastTurnId", MobileState.lastTurnId(currentThread));
             if ("steer".equals(operation)) request.put("turnId", MobileState.activeTurnId(currentThread));
             command(request, true);
         } catch (Exception e) { toast(error(e)); }
+    }
+    private void confirmDesktopQueue(String chat, String draft, String lastTurn, boolean held) {
+        if (isFinishing() || isDestroyed() || !chat.equals(selectedThreadId)) return;
+        RemoteApi original = api;
+        AlertDialog.Builder confirm = new AlertDialog.Builder(this)
+            .setTitle(held ? "桌面仍占用会话，改为排队？" : "排队发送到电脑原会话？")
+            .setMessage("由电脑使用原会话的模型和权限按顺序执行，不会打断当前任务。若电脑未接收，消息将留在队列中，可在开始前移出。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("排队发送", (d,w) -> {
+                if (original != api || isSending() || !chat.equals(selectedThreadId) || composer == null ||
+                    !draft.equals(composer.getText().toString()) || !MobileState.canQueueDesktop(currentState,currentThread) ||
+                    !chat.equals(currentThread.optString("id")) || !lastTurn.equals(MobileState.lastTurnId(currentThread))) {
+                    toast("会话或草稿已变化，请核对后重试"); return;
+                }
+                try {
+                    JSONObject request = new JSONObject().put("op","queue").put("queueTarget","desktop")
+                        .put("threadId",chat).put("expectedLastTurnId",lastTurn).put("text",draft);
+                    command(request, true, () -> { if (visible && chat.equals(selectedThreadId)) toast("已加入原会话队列，等待电脑执行"); });
+                } catch (Exception e) { toast(error(e)); }
+            });
+        if (held && currentThread != null && currentThread.optBoolean("canFork")) {
+            confirm.setNeutralButton("新建分支", (d,w) -> { if (api == original) confirmFork(chat); });
+        }
+        confirm.show();
     }
     private void command(JSONObject payload, boolean clearComposer){command(payload,clearComposer,null);}
     private void command(JSONObject payload, boolean clearComposer,Runnable confirmed){command(payload,clearComposer,confirmed,null);}
@@ -513,7 +542,10 @@ public final class MainActivity extends Activity {
                     sendErrors.put(chat, held ? "桌面占用中 · 草稿已保留" : detail);
                     if (held) occupied.add(chat);
                     if (visible && selectedThreadId.equals(chat)) {
-                        if (held && currentThread != null && currentThread.optBoolean("canFork")) confirmFork(chat);
+                        if (held && MobileState.canQueueDesktop(currentState,currentThread) && clearComposer
+                                && textBefore.equals(composer.getText().toString())) {
+                            confirmDesktopQueue(chat, textBefore, payload.optString("expectedLastTurnId"), true);
+                        } else if (held && currentThread != null && currentThread.optBoolean("canFork")) confirmFork(chat);
                         else toast(detail);
                     }
                 });
@@ -530,7 +562,8 @@ public final class MainActivity extends Activity {
         if (send == null) return;
         boolean active = !MobileState.activeTurnId(currentThread).isEmpty();
         String reason = MobileState.unavailableReason(currentState, currentThread, isSending());
-        ready = ready && reason.isEmpty();
+        boolean desktopQueue = MobileState.desktopQueueMode(currentState,currentThread);
+        ready = (ready || desktopQueue) && reason.isEmpty();
         String action=composerAction();
         boolean queueSupported = currentThread != null && currentThread.optBoolean("queueSupported");
         if (sendModeChoice != null) {
@@ -548,20 +581,27 @@ public final class MainActivity extends Activity {
             && !currentThread.optBoolean("metadataOnly") && (held || "historyOnly".equals(currentThread.optString("syncStatus")));
         forkChoice.setVisibility(canFork ? View.VISIBLE : View.GONE);
         forkChoice.setText(held ? "桌面正在占用 · 在手机新建分支  ›" : "保留历史，在新分支继续  ›");
-        composer.setHint(active && !queueSupported ? "补充当前任务的指令" : "给 Codex 发消息");
+        composer.setHint(desktopQueue ? "给原会话排队发消息" : active && !queueSupported ? "补充当前任务的指令" : "给 Codex 发消息");
         send.setEnabled((ready && !"none".equals(action)) || voice || dictating);
         send.setAlpha(send.isEnabled() ? 1f : .35f);
         send.setBackground(rounded(stop ? foreground : (palette.dark ? 0xff197c68 : 0xff106b56),22));
         UiIcon image=new UiIcon(stop?"stop":voice?"voice":"send",stop?background:Color.WHITE);image.setBounds(0,0,dp(20),dp(20));send.setCompoundDrawables(image,null,null,null);
         send.setContentDescription(dictating&&empty?"正在语音输入，点击结束":isSending()?"正在提交":stop?"停止当前回复，长按语音输入":voice?"语音输入，长按开始":"queue".equals(action)?"排队发送":"steer".equals(action)?"插话发送":"发送消息");
-        JSONArray queued=currentThread==null?null:currentThread.optJSONArray("queuedMessages");if(queueChip!=null){int count=queued==null?0:queued.length();queueChip.setVisibility(count==0?View.GONE:View.VISIBLE);queueChip.setText("已排队 "+count+" 条 · 点击查看");}
+        JSONArray queued = currentThread == null ? null : currentThread.optJSONArray("queuedMessages");
+        if (queueChip != null) {
+            int count = queued == null ? 0 : queued.length();
+            queueChip.setVisibility(count == 0 ? View.GONE : View.VISIBLE);
+            boolean unknown = count > 0 && !queueSupported && !MobileState.canQueueDesktop(currentState, currentThread);
+            queueChip.setText(unknown ? "队列待同步 · 点击查看" : "已排队 " + count + " 条 · 点击查看");
+        }
         if (sendStatus == null) return;
         String problem = sendErrors.get(selectedThreadId);
         String hint;
         if (dictating && !voiceStatus.isEmpty()) hint=voiceStatus;
         else if (isSending()) hint="正在提交，等待电脑确认…";
         else if (problem != null) hint=problem + " · 点此同步";
-        else if (!reason.isEmpty()) hint=reason + ("desktopBusy".equals(currentThread==null?"":currentThread.optString("syncStatus")) ? "" : " · 点此同步");
+        else if (desktopQueue) hint="发送到电脑原会话 · 排队执行，不打断当前任务";
+        else if (!reason.isEmpty()) hint=reason + " · 点此同步";
         else if (active) hint=stop ? "正在回复 · 点方形按钮停止" : "queue".equals(action) ? "任务结束后按顺序发送" : "立即插话 · 补充到当前任务";
         else hint="queue".equals(action) ? "消息将加入现有队列" : "长按语音输入 · 点击此处重新同步";
         sendStatus.setTextColor(problem == null ? muted : palette.dark ? 0xffffba91 : 0xff974218);
@@ -569,8 +609,22 @@ public final class MainActivity extends Activity {
     }
     private void queueDialog(){
         if(currentThread==null)return;JSONArray messages=currentThread.optJSONArray("queuedMessages");if(messages==null||messages.length()==0){toast("暂无排队消息");return;}
+        String chat = currentThread.optString("id");
+        RemoteApi original = api;
+        boolean desktop = MobileState.canQueueDesktop(currentState,currentThread);
         android.app.Dialog dialog=new android.app.Dialog(this);LinearLayout page=panel(dialog,"排队消息");ScrollView scroll=new ScrollView(this);LinearLayout items=vertical();scroll.addView(items);page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        for(int i=0;i<messages.length();i++){JSONObject message=messages.optJSONObject(i);if(message==null)continue;LinearLayout card=vertical();card.setPadding(dp(14),dp(12),dp(14),dp(12));card.setBackground(rounded(surface(38,38,38),18));TextView label=text((i+1)+". "+message.optString("text"),14,foreground);label.setMaxLines(5);card.addView(label);Button remove=button("移出队列");String state=message.optString("status");remove.setEnabled(!state.equals("sending")&&!state.equals("outcome-unknown"));remove.setOnClickListener(v->{try{command(new JSONObject().put("op","queue-remove").put("messageId",message.getString("id")),false,dialog::dismiss);}catch(Exception e){toast(error(e));}});card.addView(remove);LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.bottomMargin=dp(10);items.addView(card,space);}
+        for(int i=0;i<messages.length();i++){JSONObject message=messages.optJSONObject(i);if(message==null)continue;LinearLayout card=vertical();card.setPadding(dp(14),dp(12),dp(14),dp(12));card.setBackground(rounded(surface(38,38,38),18));TextView label=text((i+1)+". "+message.optString("text"),14,foreground);label.setMaxLines(5);card.addView(label);Button remove=button("移出队列");String state=message.optString("status");remove.setEnabled((desktop || currentThread.optBoolean("queueSupported") && currentThread.optBoolean("ready")) && !state.equals("sending") && !state.equals("outcome-unknown"));
+            remove.setOnClickListener(v -> {
+                if (original != api || !chat.equals(selectedThreadId) || (desktop && !MobileState.canQueueDesktop(currentState,currentThread))) {
+                    dialog.dismiss(); toast("会话已变化，请重新打开队列"); return;
+                }
+                try {
+                    JSONObject request = new JSONObject().put("op","queue-remove").put("messageId",message.getString("id"));
+                    if (desktop) request.put("queueTarget","desktop");
+                    command(request,false,dialog::dismiss);
+                } catch (Exception e) { toast(error(e)); }
+            });
+            card.addView(remove);LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.bottomMargin=dp(10);items.addView(card,space);}
         dialog.show();dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setLayout(Math.min(dp(420),getResources().getDisplayMetrics().widthPixels-dp(24)),(int)(getResources().getDisplayMetrics().heightPixels*.72f));
     }
     private void render(JSONObject state) throws Exception {
@@ -593,7 +647,7 @@ public final class MainActivity extends Activity {
         if (currentThread != null && (currentThread.optBoolean("metadataOnly") ||
             !state.optString("selectedThreadId").isEmpty() && !selectedThreadId.equals(state.optString("selectedThreadId")))) {
             currentThread.put("ready",false).put("approvals", new JSONArray()).put("questions", new JSONArray());
-            currentThread.remove("desktopActivity"); currentThread.remove("canFork");
+            currentThread.remove("desktopActivity"); currentThread.remove("canFork"); currentThread.remove("canQueueDesktop");
         }
         updateConnectionDot();updateUsageIndicator();
         updateQuestionCards();
@@ -611,6 +665,7 @@ public final class MainActivity extends Activity {
         selectChat.setText(title);
         status.setText(!state.optBoolean("online") ? "离线 · 显示本地保存记录 · " + SessionService.message
             : currentThread.optBoolean("ready") ? (currentThread.optJSONArray("approvals")!=null&&currentThread.optJSONArray("approvals").length()>0?"等待审批":currentThread.optJSONArray("questions")!=null&&currentThread.optJSONArray("questions").length()>0?"等待回复":!MobileState.activeTurnId(currentThread).isEmpty()?"正在处理":"已连接电脑")
+            : MobileState.desktopQueueMode(currentState,currentThread) ? "电脑正在处理 · 可排队"
             : currentThread.has("desktopActivity") ? "电脑正在处理 · 只读进度"
             : "historyOnly".equals(currentThread.optString("syncStatus")) ? "仅可查看历史"
             : "unavailable".equals(currentThread.optString("syncStatus")) ? "暂时无法读取"

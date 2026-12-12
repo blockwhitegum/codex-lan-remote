@@ -201,3 +201,107 @@ test('an incomplete local record preserves history but blocks a new turn until t
   await client.followThread('test');
   assert.equal(updates.at(-1).ready, true);
 });
+
+test('history only lists LAN submissions, never writes or returns other desktop drafts', async () => {
+  const reader = new HistoryReader();
+  for (const method of ['thread/queue/add', 'thread/queue/delete', 'thread/queue/start']) {
+    assert.throws(() => reader.request(method, {}), /禁止/);
+  }
+  const own = { id: 'q', clientUserMessageId: 'lan-601683f0-9605-4e25-b9c9-d8ee5fa4133a',
+    input: [{ type: 'text', text: 'visible' }, { type: 'image', url: 'secret' }] };
+  reader.connect = async () => {};
+  reader.request = async (method, params) => {
+    assert.equal(method, 'thread/queue/list');
+    assert.deepEqual(params, { threadId: 'chat', limit: 100 });
+    return { data: [own, { id: 'pc', input: [{type: 'text', text: 'private'}] },
+      { ...own, clientUserMessageId: 'lan-' + '-'.repeat(36) }, null], nextCursor: 'more' };
+  };
+  assert.deepEqual(await reader.desktopQueue('chat'), { messages: [{ id: 'q', prompt: 'visible' }], full: true });
+  reader.request = async () => ({ data: Array.from({length: 20}, (_, i) => ({...own, id: String(i)})) });
+  assert.equal((await reader.desktopQueue('chat')).full, true);
+});
+
+async function queueFixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'lan-queue-'));
+  t.after(() => rm(directory, { recursive: true }));
+  const path = join(directory, 'test.jsonl');
+  await writeFile(path, JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn' } }) + '\n');
+  const calls = [], queue = { messages: [], full: false };
+  const reader = { savedThread: async () => ({path}), latestSavedTurnId: async () => 'turn',
+    turns: async () => [{ id: 'turn', status: 'inProgress' }], desktopQueue: async () => structuredClone(queue) };
+  const rpc = {
+    async connect() {}, close() {},
+    async request(method, params) {
+      calls.push([method, params]);
+      if (method === 'thread/queue/delete') { queue.messages = []; return {deleted: true}; }
+      if (method !== 'thread/queue/add') throw Error('unexpected method');
+      queue.messages = [{id: 'q', prompt: params.input[0].text}];
+      return { queuedSubmission: { id: 'q', clientUserMessageId: params.clientUserMessageId } };
+    },
+  };
+  const client = new AppServerClient({ reader, controlThreadIds: ['chat'], resolveBinary: async () => 'test', queueClient: () => rpc });
+  client.initialized = true;
+  t.after(() => client.close());
+  await client.followThread('chat');
+  const add = {op: 'queue', text: 'hello', expectedLastTurnId: 'turn'};
+  return { client, reader, rpc, path, queue, calls, add, entry: client.watched.get('chat') };
+}
+
+test('desktop queue mutations never resume the thread and can only remove listed mobile submissions', async t => {
+  const {client, calls, add, entry} = await queueFixture(t);
+  const receipt = await client.changeDesktopQueue('chat', add);
+  assert.deepEqual(receipt, {accepted: true, queued: true, messageId: 'q'});
+  assert.equal(calls[0][0], 'thread/queue/add');
+  assert.match(calls[0][1].clientUserMessageId, /^lan-[a-f0-9-]{36}$/);
+  assert.deepEqual(calls[0][1].input, [{ type:'text', text:'hello', text_elements:[] }]);
+  assert.deepEqual(entry.queueMessages, [{id: 'q', prompt: 'hello'}]);
+  await assert.rejects(client.changeDesktopQueue('chat', {op:'queue-remove', messageId:'private'}), /已移出/);
+  await client.changeDesktopQueue('chat', {op:'queue-remove', messageId:'q'});
+  assert.deepEqual(calls[1], ['thread/queue/delete', {threadId:'chat', queuedSubmissionId:'q'}]);
+  assert.deepEqual(entry.queueMessages, []);
+  assert.equal(calls.length, 2);
+  assert.equal(client.queueWrites.size, 0);
+});
+
+test('missing history, queue capability, authorization and stale or changing turns all fail closed', async t => {
+  const {client, reader, path, calls, add, queue, entry} = await queueFixture(t);
+  await assert.rejects(client.changeDesktopQueue('other', add), /不支持/);
+  await assert.rejects(client.changeDesktopQueue('chat', {...add, expectedLastTurnId: 'old'}), /新消息/);
+  client.runs.set('chat', {});
+  await assert.rejects(client.changeDesktopQueue('chat', add), /不支持/);
+  client.runs.clear();
+  queue.full = true;
+  await assert.rejects(client.changeDesktopQueue('chat', add), /已满/);
+  queue.full = false;
+  reader.latestSavedTurnId = async () => 'newer';
+  await assert.rejects(client.changeDesktopQueue('chat', add), /新消息/);
+  await writeFile(path, '{');
+  await client.followThread('chat');
+  assert.equal(entry.queueVerified, false);
+  await assert.rejects(client.changeDesktopQueue('chat', add), /不支持/);
+  await writeFile(path, event('task_complete'));
+  reader.desktopQueue = async () => { throw Error('unsupported'); };
+  await client.followThread('chat');
+  assert.equal(entry.queueAvailable, false);
+  assert.equal(entry.queueVerified, true);
+  await assert.rejects(client.changeDesktopQueue('chat', add), /不支持/);
+  assert.deepEqual(calls, []);
+});
+
+test('lost or mismatched queue receipts trigger reconciliation but never replay', async t => {
+  const {client, rpc, queue, add, entry} = await queueFixture(t);
+  let count = 0;
+  rpc.request = async () => {
+    count++;
+    queue.messages = [{ id: 'received', prompt: add.text }];
+    if (count === 1) throw Error('disconnect');
+    return {queuedSubmission:{id:'received',clientUserMessageId:'wrong'}};
+  };
+  for (const expected of [1, 2]) {
+    await assert.rejects(client.changeDesktopQueue('chat', add), /避免重复提交/);
+    await client.refreshQueue('chat', entry, true);
+    assert.equal(count, expected);
+    assert.deepEqual(entry.queueMessages, queue.messages);
+    assert.equal(client.queueWrites.size, 0);
+  }
+});

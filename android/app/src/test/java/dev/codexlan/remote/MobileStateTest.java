@@ -569,6 +569,51 @@ public class MobileStateTest {
         assertEquals("steer",MobileState.composerAction(new JSONObject().put("online",true),thread,false,"details",mode));
         assertEquals("queue",MobileState.effectiveSendMode(thread.put("queueSupported",true),"queue"));
     }
+    @Test public void busyDesktopOffersOnlyAnExplicitQueueForTheSelectedWritableChat() throws Exception {
+        JSONObject thread = new JSONObject().put("id", "one").put("ready", false).put("syncStatus", "desktopBusy")
+            .put("historyReady", true).put("writable", true).put("canQueueDesktop", true).put("activeTurnId", "")
+            .put("turns", new JSONArray().put(new JSONObject().put("id", "busy").put("status", "inProgress")));
+        JSONObject state = new JSONObject().put("online", true).put("selectedThreadId", "one").put("threads", new JSONArray().put(thread));
+        assertTrue(MobileState.desktopQueueMode(state, thread));
+        assertEquals("", MobileState.unavailableReason(state, thread, false));
+        assertEquals("queue", MobileState.composerAction(state, thread, false, "next", "steer"));
+        assertEquals("none", MobileState.composerAction(state, thread, true, "next"));
+        assertEquals("none", MobileState.composerAction(state, thread, false, "  "));
+        assertEquals("", MobileState.activeTurnId(thread));
+        for (String key : new String[] { "historyReady", "writable", "canQueueDesktop" }) {
+            assertEquals("none", MobileState.composerAction(state, thread.put(key, false), false, "next"));
+            thread.put(key, true);
+        }
+        assertEquals("none", MobileState.composerAction(state, thread.put("metadataOnly", true), false, "next"));
+        thread.remove("metadataOnly");
+        assertFalse(MobileState.canQueueDesktop(state.put("selectedThreadId", "two"), thread));
+        assertFalse(MobileState.canQueueDesktop(state.put("selectedThreadId", "one").put("online", false), thread));
+        assertFalse(MobileState.canQueueDesktop(state.put("online", true), thread.put("syncStatus", "historyOnly")));
+        thread.put("syncStatus", "desktopBusy").put("turns", new JSONArray());
+        assertFalse(MobileState.canQueueDesktop(state, thread));
+    }
+    @Test public void originalQueueDoesNotReplaceNormalSendOrMobileTurnControls() throws Exception {
+        JSONObject thread = new JSONObject().put("id", "one").put("ready", true).put("syncStatus", "ready")
+            .put("historyReady", true).put("writable", true).put("canQueueDesktop", true).put("activeTurnId", "");
+        JSONObject state = new JSONObject().put("online", true).put("selectedThreadId", "one").put("threads", new JSONArray().put(thread));
+        assertTrue(MobileState.canQueueDesktop(state, thread));
+        assertEquals("start", MobileState.composerAction(state, thread, false, "hello"));
+        thread.put("activeTurnId", "mobile");
+        assertFalse(MobileState.canQueueDesktop(state, thread));
+        assertEquals("steer", MobileState.composerAction(state, thread, false, "next"));
+        assertEquals("interrupt", MobileState.composerAction(state, thread, false, ""));
+        thread.put("activeTurnId", "").put("queuedMessages", new JSONArray().put(new JSONObject().put("id", "q").put("text", "draft")));
+        assertEquals("queue", MobileState.composerAction(state, thread, false, "another"));
+        assertEquals("none", MobileState.composerAction(state, thread.put("canQueueDesktop",false), false, "next"));
+        thread.put("canQueueDesktop", true);
+        JSONObject offline = MobileState.findThread(MobileState.offline(state), "one");
+        assertFalse(offline.has("canQueueDesktop"));
+        assertFalse(offline.has("queuedMessages"));
+        assertTrue(thread.has("queuedMessages"));
+        JSONObject stale = MobileState.findThread(MobileState.merge(state, new JSONObject().put("threads", new JSONArray())), "one");
+        assertFalse(stale.has("canQueueDesktop"));
+        assertFalse(stale.has("queuedMessages"));
+    }
     @Test public void desktopProgressDoesNotGrantControlAndIsClearedOffline() throws Exception {
         JSONObject thread = new JSONObject().put("id","test").put("syncStatus","desktopBusy").put("ready",false)
             .put("desktopActivity",new JSONObject().put("summary","visible")).put("activeTurnId","old");

@@ -222,3 +222,69 @@ test('in-flight chat creation reserves its slot even when another phone selects 
   assert.equal(bridge.pendingCreations, 0);
   assert.ok(bridge.entries.has('new'));
 });
+
+test('desktop progress allows only explicit, verified original-thread queue operations', async t => {
+  const { bridge, client } = fixture([{ id: 'active' }]);
+  t.after(() => bridge.close());
+  client.isAppServer = true;
+  client.followThread = async () => {};
+  const writes = [];
+  client.changeDesktopQueue = async (id, command) => { writes.push(command.op); return { accepted: true }; };
+  await bridge.connect();
+  const queue = { op: 'queue', queueTarget: 'desktop', text: 'next', expectedLastTurnId: 'saved-turn' };
+  const saved = {conversationId: 'active', turns: stored, revision: 1, syncStatus: 'desktopBusy', ready: false, queueVerified: true};
+  client.emit('savedState', saved);
+  await assert.rejects(bridge.command('active', queue), /不支持/);
+  client.emit('desktopQueue', { conversationId: 'active', available: true, messages: [] });
+  const row = bridge.snapshot()[0];
+  assert.equal(row.canQueueDesktop, true);
+  assert.equal(row.ready, false);
+  assert.equal(row.queueSupported, false);
+  assert.equal(row.activeTurnId, '');
+  for (const op of ['start', 'interrupt', 'steer', 'approve', 'answer', 'model']) {
+    await assert.rejects(bridge.command('active', { op }), /还在执行/);
+  }
+  await assert.rejects(bridge.command('active', {...queue, queueTarget: undefined}), /不支持/);
+  await assert.rejects(bridge.command('active', {...queue, expectedLastTurnId: 'old'}), /已变化/);
+  await bridge.command('active', queue);
+  client.emit('desktopQueue', { conversationId: 'active', available: true, messages: [{id:'q',prompt:'next'}] });
+  await bridge.command('active', {op:'queue-remove', queueTarget:'desktop', messageId:'q'});
+  client.emit('savedState', {...saved, revision: 2, queueVerified: false});
+  await assert.rejects(bridge.command('active', queue), /不支持/);
+  client.emit('savedState', {...saved, revision: 3, syncStatus:'historyOnly'});
+  await assert.rejects(bridge.command('active', queue), /不支持/);
+  client.emit('savedState', {...saved, revision: 4});
+  client.emit('savedStateUnavailable','active');
+  await assert.rejects(bridge.command('active', queue), /不支持/);
+  client.emit('savedState', {...saved, revision: 5});
+  bridge.entries.get('active').writable = false;
+  await assert.rejects(bridge.command('active', queue), /不支持/);
+  assert.deepEqual(writes, ['queue', 'queue-remove']);
+});
+
+test('an idle desktop requires a confirmed writer conflict on that turn, never an automatic resend', async t => {
+  const { bridge, client } = fixture([{ id: 'active' }]);
+  t.after(() => bridge.close());
+  client.isAppServer = true;
+  client.followThread = async () => {};
+  let count = 0;
+  client.changeDesktopQueue = async () => { count++; return { accepted: true }; };
+  client.startTurn = async () => { throw Object.assign(Error('held'), { code: 'WRITER_HELD' }); };
+  await bridge.connect();
+  const saved = {conversationId:'active', turns:stored, syncStatus:'ready', ready:true, revision:1, queueVerified:true};
+  client.emit('savedState', saved);
+  client.emit('desktopQueue', {conversationId:'active', available:true, messages:[]});
+  const command = {op:'queue', queueTarget:'desktop', expectedLastTurnId:'saved-turn', text:'more'};
+  await assert.rejects(bridge.command('active', command), /已结束/);
+  await assert.rejects(bridge.command('active', {op:'start', text:'more', expectedLastTurnId:'saved-turn'}), {code:'WRITER_HELD'});
+  assert.equal(count, 0);
+  await bridge.command('active', command);
+  assert.equal(count, 1);
+  client.emit('savedState', {...saved, turns:[{id:'new'}], revision:2});
+  await assert.rejects(bridge.command('active', {...command, expectedLastTurnId:'new'}), /已结束/);
+  client.emit('desktopQueue', {conversationId:'active', available:true, messages:[{id:'q',prompt:'more'}]});
+  await assert.rejects(bridge.command('active', {op:'start',text:'more'}), /核对队列/);
+  client.emit('desktopQueue', {conversationId:'active', available:false, messages:[{id:'q',prompt:'more'}]});
+  assert.equal(bridge.snapshot()[0].queuedMessages[0].status,'outcome-unknown');
+  assert.equal(count, 1);
+});

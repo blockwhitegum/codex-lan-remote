@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mobileStateWindow } from '../server/state-sync.mjs';
+import { mobileStateWindow, prioritizeThreads } from '../server/state-sync.mjs';
 
 const chat = turns => [{ id: 'test', turns }];
 
@@ -34,4 +34,18 @@ test('one enormous turn gets a marked text preview without changing original dat
   assert.deepEqual(row.turns[0].agentMessages, ['visible']);
   assert.equal(turn.timeline.length, 1);
   assert.equal(mobileStateWindow(rows, baseline, 6, '5').payload.threads[0].turns.length, 0);
+});
+
+test('metadata rows never expose queued prompts or queue access, even when list reads failed', () => {
+  for (const canQueueDesktop of [false, true]) {
+    const other = { id:'other', canQueueDesktop, queuedMessages:[{id:'q',text:'private draft'}] };
+    const current = { id:'current', canQueueDesktop:true, queuedMessages:[{id:'ok',text:'selected draft'}] };
+    const rows = prioritizeThreads([other, current], 'current');
+    assert.equal(rows[0].canQueueDesktop, true);
+    assert.deepEqual(rows[0].queuedMessages, current.queuedMessages);
+    assert.equal(rows[1].canQueueDesktop, false);
+    assert.deepEqual(rows[1].queuedMessages, []);
+    assert.doesNotMatch(JSON.stringify(mobileStateWindow(rows, null, 1).payload), /private draft/);
+    assert.equal(other.queuedMessages.length, 1);
+  }
 });

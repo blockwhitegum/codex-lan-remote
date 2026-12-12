@@ -28,7 +28,11 @@ export class DesktopBridge extends EventEmitter {
     if (this.closed) return;
     const generation = ++this.generation;
     this.client?.close();
-    for (const entry of this.entries.values()) { entry.ready = false; }
+    for (const entry of this.entries.values()) {
+      entry.ready = false;
+      entry.queueAvailable = entry.queueVerified = false;
+      delete entry.writerHeldFor;
+    }
     const options = {
       controlThreadIds: [...this.entries.values()].filter(entry => entry.writable).map(entry => entry.id),
       timeoutMs: 30000,
@@ -56,10 +60,12 @@ export class DesktopBridge extends EventEmitter {
     for (const entry of this.entries.values()) {
       if (entry.writable && !options.controlThreadIds.includes(entry.id)) client.enableThreadControl?.(entry.id);
     }
-    client.on('savedState', ({ conversationId, turns, cwd, ready, revision, syncStatus, desktopActivity }) => {
+    client.on('savedState', ({ conversationId, turns, cwd, ready, revision, syncStatus, desktopActivity, queueVerified }) => {
       const entry = this.entries.get(conversationId);
       if (!entry || generation !== this.generation) return;
       entry.history = turns;
+      entry.queueVerified = queueVerified === true;
+      if (entry.writerHeldFor !== (turns.at(-1)?.id || '')) delete entry.writerHeldFor;
       entry.desktopActivity = desktopActivity;
       entry.syncStatus = syncStatus ?? (ready ? 'ready' : 'desktopBusy');
       entry.historyReady = true;
@@ -76,7 +82,15 @@ export class DesktopBridge extends EventEmitter {
       if (!entry || generation !== this.generation) return;
       entry.ready = false;
       entry.syncStatus = 'unavailable';
+      entry.queueVerified = false;
       entry.desktopActivity = undefined;
+      this.emit('changed');
+    });
+    client.on('desktopQueue', ({ conversationId, available, messages }) => {
+      const entry = this.entries.get(conversationId);
+      if (generation !== this.generation || !entry?.writable || !client.isAppServer) return;
+      entry.queueAvailable = available;
+      entry.desktopQueue = messages;
       this.emit('changed');
     });
     client.on('queuedMessages',({conversationId,messages})=>{if(generation!==this.generation)return;const entry=this.entries.get(conversationId);if(!entry)return;entry.nativeQueue=messages;entry.queueEpoch=(entry.queueEpoch||0)+1;this.emit('changed');});
@@ -84,6 +98,7 @@ export class DesktopBridge extends EventEmitter {
       if (generation !== this.generation) return;
       const entry = this.entries.get(conversationId);
       if (!entry) return;
+      if (client.isAppServer) entry.queueVerified = false;
       try { entry.store.apply(change); entry.ready = true; entry.syncStatus = 'ready'; entry.desktopActivity = undefined; this.emit('changed'); }
       catch { this.repairEntry(entry, generation); }
     });
@@ -163,7 +178,7 @@ export class DesktopBridge extends EventEmitter {
   reserveSlot() {
     if (this.entries.size + this.pendingCreations >= 24) {
       const idle = [...this.entries.values()].find(entry => !this.configuredIds.has(entry.id) &&
-        !activeTurn(entry.store.state) && !this.client?.runs?.has(entry.id) && !entry.loadingGeneration);
+        !activeTurn(entry.store.state) && !this.client?.runs?.has(entry.id) && !entry.queueOperation && !entry.loadingGeneration);
       if(!idle)throw Error('多个聊天正在加载，请稍后再切换');
       this.client?.unfollowThread?.(idle.id);this.entries.delete(idle.id);clearTimeout(idle.repairTimer);
     }
@@ -243,6 +258,11 @@ export class DesktopBridge extends EventEmitter {
     this.reconnectTimer.unref();
   }
   fileRoot(threadId) { return this.entries.get(threadId)?.store.state?.cwd; }
+  canQueueDesktop(entry) {
+    return !!(this.client?.isAppServer && this.client.initialized && entry.writable && entry.historyReady &&
+      entry.queueVerified && entry.queueAvailable && !this.client.runs?.has(entry.id) && !activeTurn(entry.store.state) &&
+      ((entry.ready && entry.syncStatus === 'ready') || (entry.syncStatus === 'desktopBusy' && entry.history.at(-1)?.id)));
+  }
   snapshot() {
     return [...this.entries.values()].map(entry => {
       const state = entry.store.state;
@@ -260,9 +280,14 @@ export class DesktopBridge extends EventEmitter {
           timeline: turn.timeline?.length ? turn.timeline : previous?.timeline || [],
           toolResults: turn.toolResults?.length ? turn.toolResults : previous?.toolResults || [] });
       }
+      const queue = this.client?.isAppServer ? entry.desktopQueue : entry.nativeQueue;
+      const queueUnknown = this.client?.isAppServer && !entry.queueAvailable;
       return { id: entry.id, name: entry.name || '桌面聊天', ready: entry.ready,
         queueSupported:!this.client?.isAppServer&&!!this.historyReader?.queuedMessages,
-        queuedMessages:(entry.nativeQueue||[]).slice(0,100).map(message=>({id:message.id,text:String(message.prompt||message.context?.prompt||'').slice(0,16000),status:message.submission?.status||'queued'})),
+        canQueueDesktop: this.canQueueDesktop(entry),
+        queuedMessages: (queue || []).slice(0, 100).map(message => ({ id: message.id,
+          text: String(message.prompt || message.context?.prompt || '').slice(0, 16000),
+          status: queueUnknown ? 'outcome-unknown' : message.submission?.status || 'queued' })),
         model: state?.latestThreadSettings?.model || state?.latestModel || entry.modelSettings?.model || '', reasoningEffort:state?.latestReasoningEffort || state?.latestThreadSettings?.effort || entry.modelSettings?.reasoningEffort || '',
         serviceTier:state?.latestThreadSettings?.serviceTier??entry.modelSettings?.serviceTier??'default',
         activity: entry.ready ? summary.activity : undefined,
@@ -304,6 +329,17 @@ export class DesktopBridge extends EventEmitter {
     }
     const entry = this.entries.get(threadId);
     if (!entry || !this.client?.initialized) throw new Error('聊天尚未就绪，请等待重新连接');
+    if (!this.client.isAppServer && command.queueTarget === 'desktop') throw Error('连接模式已变化，请重新同步');
+    if (this.client.isAppServer && ['queue', 'queue-remove'].includes(command.op)) {
+      if (command.queueTarget !== 'desktop' || !this.canQueueDesktop(entry)) throw Error('此会话暂不支持原会话排队，请重新同步');
+      if (command.op === 'queue') {
+        if (command.expectedLastTurnId !== (entry.history.at(-1)?.id || '')) throw Error('原会话已变化，请同步核对后再排队');
+        if (entry.syncStatus !== 'desktopBusy' && !entry.desktopQueue?.length && entry.writerHeldFor !== command.expectedLastTurnId) {
+          throw Error('电脑已结束这一轮，请核对最新回复后正常发送');
+        }
+      }
+      return this.client.changeDesktopQueue(threadId, command);
+    }
     if (!entry.ready) {
       if (this.client.isAppServer && entry.store.state?.threadRuntimeStatus?.type === 'active') {
         throw Error('电脑上的这一轮还在执行，请等它完成后再从手机续发');
@@ -341,7 +377,14 @@ export class DesktopBridge extends EventEmitter {
       await this.client.removeQueuedMessage(threadId,command.messageId,entry.owner);this.emit('changed');
     } else if (command.op === 'start') {
       if (active) throw new Error('聊天正在执行，请等待完成或使用追加指令');
-      await this.client.startTurn(threadId, command.text, { ownerId: entry.owner, expectedLastTurnId: command.expectedLastTurnId });
+      if (this.client.isAppServer && entry.desktopQueue?.length) throw Error('原会话有消息正在排队，请先核对队列');
+      try {
+        await this.client.startTurn(threadId, command.text, { ownerId: entry.owner, expectedLastTurnId: command.expectedLastTurnId });
+        delete entry.writerHeldFor;
+      } catch (error) {
+        if (this.client.isAppServer && error.code === 'WRITER_HELD') entry.writerHeldFor = command.expectedLastTurnId;
+        throw error;
+      }
     } else if (command.op === 'steer') {
       if (!active) throw new Error('没有正在执行的任务');
       if (command.turnId && command.turnId !== active.turnId) throw Error('任务已变化，请核对后重新发送');

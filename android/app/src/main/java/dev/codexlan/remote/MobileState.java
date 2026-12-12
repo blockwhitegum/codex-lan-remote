@@ -29,8 +29,23 @@ final class MobileState {
         JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length()-1);
         return last == null ? "" : last.optString("id");
     }
+    // A queue accepted by the desktop is not permission to steer, stop, answer
+    // or approve anything in the desktop-owned turn.
+    static boolean canQueueDesktop(JSONObject state, JSONObject thread) {
+        if (state == null || !state.optBoolean("online") || thread == null || !thread.optBoolean("canQueueDesktop")
+            || !thread.optBoolean("writable") || !thread.optBoolean("historyReady") || thread.optBoolean("metadataOnly")
+            || thread.optString("id").isEmpty() || !thread.optString("id").equals(state.optString("selectedThreadId"))
+            || !activeTurnId(thread).isEmpty()) return false;
+        if (thread.optBoolean("ready")) return "ready".equals(thread.optString("syncStatus"));
+        return "desktopBusy".equals(thread.optString("syncStatus")) && !lastTurnId(thread).isEmpty();
+    }
+    static boolean desktopQueueMode(JSONObject state, JSONObject thread) {
+        if (!canQueueDesktop(state,thread)) return false;
+        JSONArray pending = thread.optJSONArray("queuedMessages");
+        return "desktopBusy".equals(thread.optString("syncStatus")) || pending != null && pending.length() > 0;
+    }
     static String effectiveSendMode(JSONObject thread, String preferred) {
-        // The standalone server can steer, but does not have the native queue.
+        // Mobile-owned turns use steer; the desktop queue is a separate action.
         return thread != null && thread.optBoolean("queueSupported") ? preferred : "steer";
     }
     static String replacementSelection(JSONArray catalog,String missing){
@@ -48,7 +63,7 @@ final class MobileState {
                     // Stored content fills the cache; the latest live status always wins.
                     JSONArray liveTurns=live.optJSONArray("turns");if(live.optBoolean("ready")&&liveTurns!=null)for(int j=0;j<liveTurns.length();j++){JSONObject current=liveTurns.getJSONObject(j),cached=turns.get(current.optString("id"));if(cached!=null){cached=copyFields(cached);for(String field:new String[]{"status","failureReason","startedAtMs"})if(current.has(field))cached.put(field,current.get(field));turns.put(current.optString("id"),cached);}}
                     while(turns.size()>50)turns.remove(turns.keySet().iterator().next());row=copyFields(history).put("turns",new JSONArray(turns.values()));
-                    if(live.optBoolean("ready")||live.has("syncStatus"))for(String field:new String[]{"syncStatus","desktopActivity","canFork","ready","writable","activeTurnId","approvals","questions","queueSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity"})if(live.has(field))row.put(field,live.get(field));
+                    if(live.optBoolean("ready")||live.has("syncStatus"))for(String field:new String[]{"syncStatus","desktopActivity","canFork","canQueueDesktop","ready","writable","activeTurnId","approvals","questions","queueSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity"})if(live.has(field))row.put(field,live.get(field));
                 }
                 row.put("historyUpdatedAt",history.optLong("historyUpdatedAt"));}
             after.put(row);
@@ -73,6 +88,7 @@ final class MobileState {
     static String composerAction(JSONObject state, JSONObject thread, boolean sending, String draft,String mode) {
         if (!unavailableReason(state,thread,sending).isEmpty()) return "none";
         boolean active=!activeTurnId(thread).isEmpty(), hasText=draft!=null && !draft.trim().isEmpty();
+        if (desktopQueueMode(state, thread)) return hasText ? "queue" : "none";
         if(active&&hasText&&"steer".equals(mode))return "steer";
         if(active&&hasText&&"queue".equals(mode)&&!thread.optBoolean("queueSupported"))return "none";
         boolean queued=thread.optBoolean("queueSupported")&&(active||thread.optJSONArray("queuedMessages")!=null&&thread.optJSONArray("queuedMessages").length()>0);
@@ -134,13 +150,16 @@ final class MobileState {
         if (thread == null || thread.optBoolean("metadataOnly") || !state.optString("selectedThreadId").isEmpty()
             && !state.optString("selectedThreadId").equals(thread.optString("id"))) return "正在加载所选会话";
         switch (thread.optString("syncStatus")) {
-            case "desktopBusy": return "电脑正在处理 · 完成后可发送";
+            case "desktopBusy": return canQueueDesktop(state, thread) ? "" : "电脑正在处理 · 暂时无法排队";
             case "historyOnly": return "仅可查看历史 · 原会话写入状态未知";
             case "unavailable": return "暂时无法读取电脑会话";
             case "syncing": return "正在同步最新消息";
         }
         if (!thread.optBoolean("ready")) return "聊天历史可读，请先在电脑打开该聊天，或点击重新同步";
         if (!thread.optBoolean("writable", true)) return "此聊天仅允许读取，需要在电脑授权后发送";
+        JSONArray queue = thread.optJSONArray("queuedMessages");
+        if (queue != null && queue.length() > 0 && !thread.optBoolean("queueSupported") && !canQueueDesktop(state, thread))
+            return "排队状态待确认，请先同步核对";
         return "";
     }
     static JSONObject copyFields(JSONObject source) throws Exception {
@@ -160,6 +179,7 @@ final class MobileState {
                     // each token, or re-expose stale controls after reconnection.
                     thread.put("ready", false).put("activeTurnId", "").put("approvals", new JSONArray()).put("questions", new JSONArray());
                     thread.remove("desktopActivity"); thread.remove("syncStatus"); thread.remove("canFork");
+                    thread.remove("canQueueDesktop"); thread.remove("queuedMessages");
                     threads.put(thread.getString("id"), thread);
                     continue;
                 }
@@ -211,6 +231,7 @@ final class MobileState {
             cleared.put(row);
             row.put("ready", false).put("activeTurnId", "").put("approvals", new JSONArray()).put("questions", new JSONArray());
             row.remove("desktopActivity"); row.remove("syncStatus"); row.remove("canFork");
+            row.remove("canQueueDesktop"); row.remove("queuedMessages");
         }
         return result;
     }
