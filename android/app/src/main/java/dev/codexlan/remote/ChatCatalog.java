@@ -13,9 +13,9 @@ final class ChatCatalog {
                 if(row==null){ row=new JSONObject(); rows.put(id,row); }
                 // The drawer never needs the transcript or private tool detail.
                 for (String field : new String[]{"id","groupId","groupName","groupOrder","order","pinned","projectPinned","updatedAt",
-                        "name","ready","historyReady","syncStatus","activeTurnId","metadataOnly","writable","canFork","canQueueDesktop"}) {
+                        "name","ready","historyReady","syncStatus","activeTurnId","sharedTurn","interruptPending","metadataOnly","writable","canFork","canQueueDesktop"}) {
                     if (!next.has(field)) continue;
-                    if ("threads".equals(key) && row.has(field) && !Arrays.asList("ready","historyReady","syncStatus","activeTurnId","metadataOnly","writable","canFork","canQueueDesktop").contains(field)) continue;
+                    if ("threads".equals(key) && row.has(field) && !Arrays.asList("ready","historyReady","syncStatus","activeTurnId","sharedTurn","interruptPending","metadataOnly","writable","canFork","canQueueDesktop").contains(field)) continue;
                     row.put(field,next.get(field));
                 }
             }

@@ -3,7 +3,7 @@
 <body><main>
 <header><div><span class="eyebrow">CODEX LAN · 电脑端插件</span><h1>手机连接</h1><p>连接你的电脑，在手机上继续任务、查看进度和处理审批。</p></div><span id="badge" class="badge">读取状态…</span></header>
 <div id="feedback" role="status" aria-live="polite"></div>
-<nav class="settings-nav" aria-label="设置导航"><button type="button" class="secondary" data-section="settings">连接设置</button><button type="button" class="secondary" data-section="pair">配对手机</button><button type="button" class="secondary" data-section="devices">授权设备</button><button type="button" class="secondary" id="settingsHelp">下次如何打开设置？</button></nav>
+<nav class="settings-nav" aria-label="设置导航"><a class="open-chat" href="/chat.html">共享会话 →</a><button type="button" class="secondary" data-section="settings">连接设置</button><button type="button" class="secondary" data-section="pair">配对手机</button><button type="button" class="secondary" data-section="devices">授权设备</button><button type="button" class="secondary" id="settingsHelp">下次如何打开设置？</button></nav>
 <section class="overview"><div><span class="label" id="activeMode">当前连接</span><strong id="address">尚未启动</strong><small id="desktopStatus">等待桌面接口</small></div><div class="actions"><button id="start">保存并启用</button><button id="stop" class="secondary">停止当前连接</button></div></section>
 <div class="grid"><section class="card"><h2>连接设置</h2><p class="hint">两种方式独立保存。选择页面不会切换正在使用的连接，点击“保存并启用”后生效。</p>
 <form id="settings">
@@ -15,5 +15,5 @@
 <div class="actions"><button type="submit" id="saveStart">保存并启用局域网</button><button type="button" id="saveOnly" class="secondary">仅保存设置</button></div><small id="modeHint">当前编辑局域网配置。</small></form></section>
 <div><section class="card"><h2>配对手机</h2><p id="pairHint" class="hint"></p><p id="phoneCidrRow" class="hint" hidden>手机地址 · DHCP 自动分配，避免手动填写重复地址。</p><div id="pairing" hidden><div id="qr"></div><p id="expires" class="hint"></p><details><summary>完整配对信息（请勿分享）</summary><textarea id="pairingJson" readonly rows="6" aria-label="手机配对信息"></textarea></details><button id="copy" class="secondary">复制完整配对信息</button></div><button id="pair">生成新的配对码</button></section>
 <section class="card"><h2>已授权手机</h2><div id="devices" class="hint">服务启动后显示设备。</div></section><section class="card"><h2>运行记录</h2><div id="events" class="hint">暂无记录</div><p class="hint">停止连接只管理插件拥有的服务；不会停止你自行运行的 EasyTier。</p></section></div></div>
-<footer>Codex LAN Remote · 0.4.16-preview · 设置页仅在本机开放。已有网络名称来自本机保存配置；全新安装不预填个人网络名称。</footer>
+<footer>Codex LAN Remote · 设置页仅在本机开放。已有网络名称来自本机保存配置；全新安装不预填个人网络名称。</footer>
 </main></body></html>

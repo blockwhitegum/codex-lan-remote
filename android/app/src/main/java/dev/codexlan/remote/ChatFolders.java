@@ -31,7 +31,9 @@ final class ChatFolders extends ListView {
     ChatFolders(Activity activity,List<JSONObject> rows,String computer,String selected,Consumer<String> open,Consumer<String> create){super(activity);this.activity=activity;this.rows=rows;this.computer=computer;this.selected=selected;this.open=open;this.create=create;palette=UiPalette.of(activity);preferences=activity.getSharedPreferences("chatFolders",Context.MODE_PRIVATE);setDivider(null);setSelector(android.R.color.transparent);setPadding(0,dp(2),0,dp(8));setClipToPadding(false);setAdapter(adapter);rebuild(true);}
     private String subtitle(JSONObject row) {
         String state;
-        if ("desktopBusy".equals(row.optString("syncStatus"))) state = row.optBoolean("canQueueDesktop") ? "电脑正在处理 · 可排队" : "电脑正在处理";
+        if (row.optBoolean("interruptPending")) state = "等待停止确认";
+        else if (row.optBoolean("sharedTurn")) state = "共享中 · 可插话和停止";
+        else if ("desktopBusy".equals(row.optString("syncStatus"))) state = row.optBoolean("canQueueDesktop") ? "电脑正在处理 · 可排队" : "电脑正在处理";
         else if ("historyOnly".equals(row.optString("syncStatus"))) state = row.optBoolean("canFork") ? "仅历史 · 可新建分支" : "仅历史";
         else if ("unavailable".equals(row.optString("syncStatus"))) state = "暂时无法读取";
         else if (row.optBoolean("ready") && !row.optBoolean("writable", true)) state = "只读";
@@ -47,11 +49,20 @@ final class ChatFolders extends ListView {
     }
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     private TextView text(String value,int size,int color){TextView view=new TextView(activity);view.setText(value);view.setTextColor(color);view.setTextSize(size);return view;}
-    private boolean expanded(String group){boolean current=false;for(JSONObject row:rows)if(row.optString("id").equals(selected)&&row.optString("groupId","chats").equals(group))current=true;return !query.isEmpty()||preferences.getBoolean(computer+":"+group,current||group.equals("pinned"));}
+    private boolean expanded(String group){boolean current=false;for(JSONObject row:rows)if(row.optString("id").equals(selected)&&row.optString("groupId","chats").equals(group))current=true;return !query.isEmpty()||preferences.getBoolean(computer+":"+group,current||group.equals("pinned")||group.equals("shared:live"));}
     void query(String value){query=value.trim().toLowerCase(Locale.ROOT);rebuild(true);}
-    private void rebuild(boolean force){StringBuilder next=new StringBuilder(query);for(JSONObject row:rows)next.append(row.optString("id")).append(row.optString("name")).append(row.optString("groupId")).append(row.optString("groupName")).append(row.optBoolean("projectPinned")).append(row.optInt("groupOrder")).append(row.optInt("order")).append(row.optBoolean("ready")).append(row.optBoolean("historyReady")).append(row.optBoolean("writable")).append(row.optBoolean("canFork")).append(row.optBoolean("canQueueDesktop")).append(row.optString("syncStatus")).append(row.optString("activeTurnId")).append(row.optLong("updatedAt"));if(!force&&next.toString().equals(signature))return;signature=next.toString();
-        int first=getFirstVisiblePosition(),offset=getChildCount()==0?0:getChildAt(0).getTop();visible.clear();headers.clear();LinkedHashMap<String,List<JSONObject>> groups=new LinkedHashMap<>();for(JSONObject row:rows){if(!row.optString("name").toLowerCase(Locale.ROOT).contains(query)&&!row.optString("groupName").toLowerCase(Locale.ROOT).contains(query))continue;groups.computeIfAbsent(row.optString("groupId","chats"),k->new ArrayList<>()).add(row);}
-        for(Map.Entry<String,List<JSONObject>> group:groups.entrySet()){try{JSONObject source=group.getValue().get(0),header=new JSONObject().put("id","folder:"+group.getKey()).put("groupId",group.getKey()).put("groupName",source.optString("groupName","其他会话")).put("count",group.getValue().size()).put("projectPinned",source.optBoolean("projectPinned")).put("baseThreadId",group.getKey().startsWith("project:")?source.optString("id"):"");headers.add(header.getString("id"));visible.add(header);if(expanded(group.getKey()))visible.addAll(group.getValue());}catch(Exception ignored){}}
+    private void rebuild(boolean force){StringBuilder next=new StringBuilder(query);for(JSONObject row:rows)next.append(row.optString("id")).append(row.optString("name")).append(row.optString("groupId")).append(row.optString("groupName")).append(row.optBoolean("projectPinned")).append(row.optInt("groupOrder")).append(row.optInt("order")).append(row.optBoolean("ready")).append(row.optBoolean("historyReady")).append(row.optBoolean("writable")).append(row.optBoolean("canFork")).append(row.optBoolean("canQueueDesktop")).append(row.optBoolean("sharedTurn")).append(row.optBoolean("interruptPending")).append(row.optString("syncStatus")).append(row.optString("activeTurnId")).append(row.optLong("updatedAt"));if(!force&&next.toString().equals(signature))return;signature=next.toString();
+        int first=getFirstVisiblePosition(),offset=getChildCount()==0?0:getChildAt(0).getTop();visible.clear();headers.clear();
+        LinkedHashMap<String,List<JSONObject>> groups = new LinkedHashMap<>();
+        // Keep live sessions easy to reach even inside a collapsed project.
+        groups.put("shared:live", new ArrayList<>());
+        for (JSONObject row: rows) {
+            if (!row.optString("name").toLowerCase(Locale.ROOT).contains(query) && !row.optString("groupName").toLowerCase(Locale.ROOT).contains(query)) continue;
+            String group = row.optBoolean("sharedTurn") ? "shared:live" : row.optString("groupId","chats");
+            groups.computeIfAbsent(group, k -> new ArrayList<>()).add(row);
+        }
+        if (groups.get("shared:live").isEmpty()) groups.remove("shared:live");
+        for(Map.Entry<String,List<JSONObject>> group:groups.entrySet()){try{JSONObject source=group.getValue().get(0),header=new JSONObject().put("id","folder:"+group.getKey()).put("groupId",group.getKey()).put("groupName",group.getKey().equals("shared:live") ? "共享中" : source.optString("groupName","其他会话")).put("count",group.getValue().size()).put("projectPinned",source.optBoolean("projectPinned")).put("baseThreadId",group.getKey().startsWith("project:")?source.optString("id"):"");headers.add(header.getString("id"));visible.add(header);if(expanded(group.getKey()))visible.addAll(group.getValue());}catch(Exception ignored){}}
         if(visible.isEmpty())try{JSONObject empty=new JSONObject().put("id","folder:empty").put("groupId","empty").put("groupName","没有找到匹配的会话").put("count",0);headers.add("folder:empty");visible.add(empty);}catch(Exception ignored){}
         adapter.notifyDataSetChanged();if(!force)setSelectionFromTop(first,offset);
     }

@@ -670,4 +670,62 @@ public class MobileStateTest {
         MobileState.offline(before);
         assertTrue(source.has("desktopActivity"));
     }
+
+    @Test public void sharedTurnConfirmationIsBoundToTheLiveChatAndTurn() throws Exception {
+        JSONObject thread = new JSONObject().put("id", "a").put("activeTurnId", "first").put("sharedTurn", true)
+            .put("ready", true).put("writable", true).put("syncStatus", "ready");
+        JSONObject state = new JSONObject().put("selectedThreadId", "a").put("online", true).put("threads", new JSONArray().put(thread));
+        assertTrue(MobileState.canControlTurn(state, thread, "a", "first", false));
+        assertEquals("steer", MobileState.composerAction(state, thread, false, "one more thing", MobileState.effectiveSendMode(thread, "queue")));
+        assertEquals("interrupt", MobileState.composerAction(state, thread, false, ""));
+        assertFalse(MobileState.canControlTurn(state, thread, "a", "first", true));
+        assertFalse(MobileState.canControlTurn(state, thread, "b", "first", false));
+        assertFalse(MobileState.canControlTurn(state, thread.put("activeTurnId", "second"), "a", "first", false));
+        assertFalse(MobileState.canControlTurn(state.put("selectedThreadId", "b"), thread, "a", "second", false));
+        state.put("selectedThreadId", "a");
+        for (String flag : new String[]{"metadataOnly", "runTransition", "interruptPending"}) {
+            assertFalse(MobileState.canControlTurn(state, thread.put(flag, true), "a", "second", false));
+            assertEquals("none", MobileState.composerAction(state, thread, false, "draft"));
+            thread.remove(flag);
+        }
+        assertFalse(MobileState.canControlTurn(state, thread.put("writable", false), "a", "second", false));
+        thread.put("writable", true).put("interruptPending", true);
+        JSONObject offline = MobileState.offline(state), cached = MobileState.findThread(offline, "a");
+        assertFalse(cached.has("interruptPending")); assertFalse(cached.has("sharedTurn"));
+        assertFalse(MobileState.canControlTurn(offline, cached, "a", "second", false));
+    }
+    @Test public void sharedTaskNoticeRequiresTerminalHistoryNotAStopReceipt() throws Exception {
+        JSONObject turn = new JSONObject().put("id", "t").put("status", "inProgress").put("input", "test");
+        JSONObject row = new JSONObject().put("id", "a").put("activeTurnId", "t").put("sharedTurn", true)
+            .put("ready", true).put("interruptPending", true).put("turns", new JSONArray().put(turn));
+        assertFalse(ChatRows.build(row).stream().anyMatch(item -> item.type.equals("notice")));
+        JSONObject drawer = ChatCatalog.rows(new JSONObject().put("threads", new JSONArray().put(row))).get(0);
+        assertTrue(drawer.getBoolean("sharedTurn")); assertTrue(drawer.getBoolean("interruptPending")); assertFalse(drawer.has("turns"));
+        row.put("activeTurnId", "").put("interruptPending", false).put("sharedTurn", false);
+        turn.put("status", "interrupted");
+        assertEquals(1, ChatRows.build(row).stream().filter(item -> item.type.equals("notice") && item.data.optString("text").equals("本轮已停止")).count());
+        turn.put("status", "completed");
+        assertFalse(ChatRows.build(row).stream().anyMatch(item -> item.type.equals("notice")));
+    }
+    @Test public void steeringDraftCannotSilentlyBecomeANewTurnOrAnotherLiveTurn() throws Exception {
+        JSONObject row = new JSONObject().put("ready", true).put("activeTurnId", "one")
+            .put("turns", new JSONArray().put(new JSONObject().put("id", "one")));
+        String target = MobileState.draftTarget(row);
+        assertEquals("steer:one", target);
+        assertNotEquals(target, MobileState.draftTarget(row.put("activeTurnId", "two")));
+        assertEquals("start:one", MobileState.draftTarget(row.put("activeTurnId", "")));
+        assertNotEquals(target, MobileState.draftTarget(row));
+    }
+    @Test public void stopBeforeSteerConsumptionDoesNotClaimDeliveryOrLeakIntoNextTurn() throws Exception {
+        SentMessages sent = new SentMessages();
+        JSONObject chat = echoThread("initial");
+        JSONObject last = chat.getJSONArray("turns").getJSONObject(0).put("status", "inProgress");
+        sent.accepted("chat", "request", "same", SentMessages.users(chat).keySet(), last.getString("id"));
+        assertTrue(sent.project(chat).getJSONArray("confirmedMessages").getJSONObject(0).getString("delivery").contains("等待"));
+        last.put("status", "interrupted");
+        assertTrue(sent.project(chat).getJSONArray("confirmedMessages").getJSONObject(0).getString("delivery").contains("未确认"));
+        chat.getJSONArray("turns").put(new JSONObject().put("id", "later").put("status", "inProgress"));
+        assertEquals(0, sent.project(chat).getJSONArray("confirmedMessages").length());
+        assertFalse(sent.project(chat).has("confirmedMessages"));
+    }
 }

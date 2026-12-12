@@ -45,7 +45,7 @@ final class MobileState {
         return "desktopBusy".equals(thread.optString("syncStatus")) || pending != null && pending.length() > 0;
     }
     static String effectiveSendMode(JSONObject thread, String preferred) {
-        // Mobile-owned turns use steer; the desktop queue is a separate action.
+        // Shared turns use steer; the desktop queue is a separate action.
         return thread != null && thread.optBoolean("queueSupported") ? preferred : "steer";
     }
     static String replacementSelection(JSONArray catalog,String missing){
@@ -63,7 +63,7 @@ final class MobileState {
                     // Stored content fills the cache; the latest live status always wins.
                     JSONArray liveTurns=live.optJSONArray("turns");if(live.optBoolean("ready")&&liveTurns!=null)for(int j=0;j<liveTurns.length();j++){JSONObject current=liveTurns.getJSONObject(j),cached=turns.get(current.optString("id"));if(cached!=null){cached=copyFields(cached);for(String field:new String[]{"status","failureReason","startedAtMs"})if(current.has(field))cached.put(field,current.get(field));turns.put(current.optString("id"),cached);}}
                     while(turns.size()>50)turns.remove(turns.keySet().iterator().next());row=copyFields(history).put("turns",new JSONArray(turns.values()));
-                    if(live.optBoolean("ready")||live.has("syncStatus"))for(String field:new String[]{"syncStatus","desktopActivity","canFork","canQueueDesktop","ready","writable","activeTurnId","approvals","questions","queueSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity"})if(live.has(field))row.put(field,live.get(field));
+                    if(live.optBoolean("ready")||live.has("syncStatus"))for(String field:new String[]{"syncStatus","desktopActivity","canFork","canQueueDesktop","ready","writable","activeTurnId","sharedTurn","interruptPending","runTransition","approvals","questions","queueSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity"})if(live.has(field))row.put(field,live.get(field));
                 }
                 row.put("historyUpdatedAt",history.optLong("historyUpdatedAt"));}
             after.put(row);
@@ -144,11 +144,25 @@ final class MobileState {
         JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length() - 1);
         return last != null && "inProgress".equals(last.optString("status")) ? last.optString("id") : "";
     }
+    static String draftTarget(JSONObject thread) {
+        String turn = activeTurnId(thread);
+        return turn.isEmpty() ? "start:" + lastTurnId(thread) : "steer:" + turn;
+    }
+    // Captured before opening a confirmation dialog, then checked again at
+    // submission. A fresh turn in the same chat is a different target.
+    static boolean canControlTurn(JSONObject state, JSONObject thread, String chat, String turn, boolean sending) {
+        return chat != null && !chat.isEmpty() && turn != null && !turn.isEmpty()
+            && unavailableReason(state,thread,sending).isEmpty()
+            && chat.equals(state.optString("selectedThreadId")) && chat.equals(thread.optString("id"))
+            && turn.equals(activeTurnId(thread)) && !desktopQueueMode(state,thread);
+    }
     static String unavailableReason(JSONObject state, JSONObject thread, boolean sending) {
         if (sending) return "正在提交，请稍候…";
         if (state == null || !state.optBoolean("online")) return "连接中断，草稿已保留";
         if (thread == null || thread.optBoolean("metadataOnly") || !state.optString("selectedThreadId").isEmpty()
             && !state.optString("selectedThreadId").equals(thread.optString("id"))) return "正在加载所选会话";
+        if (thread.optBoolean("interruptPending")) return "已请求停止，等待本轮结束";
+        if (thread.optBoolean("runTransition")) return "正在同步任务状态";
         switch (thread.optString("syncStatus")) {
             case "desktopBusy": return canQueueDesktop(state, thread) ? "" : "电脑正在处理 · 暂时无法排队";
             case "historyOnly": return "仅可查看历史 · 原会话写入状态未知";
@@ -180,6 +194,7 @@ final class MobileState {
                     thread.put("ready", false).put("activeTurnId", "").put("approvals", new JSONArray()).put("questions", new JSONArray());
                     thread.remove("desktopActivity"); thread.remove("syncStatus"); thread.remove("canFork");
                     thread.remove("canQueueDesktop"); thread.remove("queuedMessages");
+                    thread.remove("sharedTurn"); thread.remove("interruptPending"); thread.remove("runTransition");
                     threads.put(thread.getString("id"), thread);
                     continue;
                 }
@@ -232,6 +247,7 @@ final class MobileState {
             row.put("ready", false).put("activeTurnId", "").put("approvals", new JSONArray()).put("questions", new JSONArray());
             row.remove("desktopActivity"); row.remove("syncStatus"); row.remove("canFork");
             row.remove("canQueueDesktop"); row.remove("queuedMessages");
+            row.remove("sharedTurn"); row.remove("interruptPending"); row.remove("runTransition");
         }
         return result;
     }

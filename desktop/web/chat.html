@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>共享会话 · Codex LAN+</title>
+  <link rel="stylesheet" href="/chat.css">
+  <script src="/chat.js" defer></script>
+</head>
+<body>
+  <aside>
+    <div class="brand"><span class="mark" aria-hidden="true"></span>Codex LAN<span>+</span></div>
+    <div class="list-heading"><h1>共享会话</h1><button id="refresh">刷新列表</button></div>
+    <input type="search" id="filter" aria-label="搜索会话或项目" placeholder="搜索会话或项目" autocomplete="off">
+    <nav id="threads" aria-label="会话列表"></nav>
+    <a href="/">← 手机连接设置</a>
+  </aside>
+  <main>
+    <header>
+      <div class="heading"><small id="project">本机控制台</small><h2 id="title">选择会话</h2></div>
+      <button id="create" hidden>＋ 新建会话</button>
+      <button id="fork" hidden>新建分支</button>
+    </header>
+    <section id="timeline" aria-label="会话记录" tabindex="0">
+      <div class="welcome" id="welcome">
+        <span class="mark" aria-hidden="true"></span>
+        <h2>在电脑发起，用手机接着聊</h2>
+        <p>选择一个空闲会话，或者在选中的项目里新建会话。发送后，在手机 LAN+ 打开同名会话，就能即时插话、停止当前任务。</p>
+        <p>原版桌面正在执行的任务不能从这里接管。手机仍可查看进度、排队发送。</p>
+      </div>
+      <div id="messages"></div>
+    </section>
+    <footer>
+      <div id="feedback" role="status" aria-live="polite"></div>
+      <div id="progress" hidden></div>
+      <div id="composer">
+        <textarea id="draft" rows="3" maxlength="16000" aria-label="消息" placeholder="先选择会话" disabled></textarea>
+        <div class="controls">
+          <span id="status">正在连接…</span>
+          <button id="stop" class="danger" hidden>停止任务</button>
+          <button id="send" class="primary" disabled>发送</button>
+        </div>
+      </div>
+      <small>Ctrl / ⌘ + Enter 发送 · 关闭此页不会停止任务 · 审批和问题请在手机处理</small>
+    </footer>
+  </main>
+  <dialog id="confirm">
+    <form method="dialog">
+      <h2 id="promptTitle"></h2><p id="promptBody"></p>
+      <input id="newName" aria-label="新会话名称" maxlength="80" placeholder="新会话名称（可选）" autocomplete="off" hidden>
+      <div class="actions"><button value="cancel" autofocus>取消</button><button id="ok" value="ok" class="primary">确认</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

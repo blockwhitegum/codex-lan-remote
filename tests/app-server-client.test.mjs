@@ -305,3 +305,16 @@ test('lost or mismatched queue receipts trigger reconciliation but never replay'
     assert.equal(client.queueWrites.size, 0);
   }
 });
+
+test('steering checks the exact live RPC receipt, not just transport success', async () => {
+  const client = new AppServerClient({ controlThreadIds: ['chat'] });
+  const run = { turn: { id: 'live', status: 'inProgress' }, rpc: { request: async () => ({ turnId: 'different' }) } };
+  client.runs.set('chat', run);
+  await assert.rejects(client.steerTurn('chat', 'draft', { expectedTurnId: 'old' }), /变化/);
+  await assert.rejects(client.steerTurn('chat', 'draft', { expectedTurnId: 'live' }), /回执/);
+  run.rpc.request = async () => { throw Error('timeout'); };
+  await assert.rejects(client.interruptTurn('chat', 'live'), /timeout/);
+  assert.equal(run.stopping, false);
+  run.turn.status = 'completed';
+  await assert.rejects(client.interruptTurn('chat', 'live'), /变化/);
+});

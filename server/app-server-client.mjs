@@ -455,9 +455,11 @@ export class AppServerClient extends EventEmitter {
     }
     if (params.threadId !== run.id) return;
     if (method === 'turn/started' || method === 'turn/completed') {
+      if (!params.turn?.id || run.turn && run.turn.id !== params.turn.id) return;
       run.turn = params.turn;
       for (const item of run.turn.items || []) recordItem(run.items, item);
       if (method === 'turn/completed') {
+        clearTimeout(run.stopTimer);
         run.approvals.clear();
         // Finished history is persisted by the server. Let the next refresh
         // reload it from disk before another run can start.
@@ -484,10 +486,11 @@ export class AppServerClient extends EventEmitter {
   async startTurn(id, text, { expectedLastTurnId } = {}) {
     if (!this.initialized || !this.controlThreadIds.has(id)) throw Error('此聊天未授权续发');
     if (this.runs.has(id) || this.queueWrites.has(id)) throw Error('这一轮尚未结束，请稍后重试');
-    if (this.runs.size >= 3) throw Error('当前有多个手机任务正在运行，请稍后重试');
+    if (this.runs.size >= 3) throw Error('当前有多个共享任务正在运行，请稍后重试');
 
     const run = { id, items: new Map(), approvals: new Map(), startedAt: Date.now() };
     this.runs.set(id, run);
+    this.emit('runChanged');
     let startedRequest = false;
     try {
       const { thread, key } = await this.assertIdle(id);
@@ -554,9 +557,11 @@ export class AppServerClient extends EventEmitter {
 
   finishRun(run) {
     clearTimeout(run.startTimer);
+    clearTimeout(run.stopTimer);
     clearTimeout(run.finishTimer);
     if (this.runs.get(run.id) !== run) return;
     this.runs.delete(run.id);
+    this.emit('runChanged');
     const entry = this.watched.get(run.id);
     if (!entry || !this.initialized) return;
     entry.key = undefined;
@@ -578,16 +583,40 @@ export class AppServerClient extends EventEmitter {
     return { applied: true };
   }
 
-  steerTurn(id, text) {
+  liveRun(id, turnId) {
     const run = this.runs.get(id);
-    if (!run?.turn || run.turn.status !== 'inProgress') throw Error('手机没有正在执行的这一轮');
-    return run.rpc.request('turn/steer', { threadId: id, expectedTurnId: run.turn.id, input: input(text) });
+    if (!turnId || run?.turn?.status !== 'inProgress' || run.turn.id !== turnId) throw Error('任务已变化，请刷新后再操作');
+    if (run.stopping) throw Error('已请求停止，请等待当前任务结束');
+    return run;
   }
 
-  interruptTurn(id, turnId) {
-    const run = this.runs.get(id);
-    if (!run?.turn || run.turn.id !== turnId) throw Error('任务已变化，请刷新后再操作');
-    return run.rpc.request('turn/interrupt', { threadId: id, turnId });
+  async steerTurn(id, text, { expectedTurnId } = {}) {
+    const run = this.liveRun(id, expectedTurnId);
+    const receipt = await run.rpc.request('turn/steer', { threadId: id, expectedTurnId, input: input(text) });
+    if (receipt?.turnId !== expectedTurnId) throw Error('插话回执与当前任务不符，请同步核对，不要重复发送');
+    return receipt;
+  }
+
+  async interruptTurn(id, turnId) {
+    const run = this.liveRun(id, turnId);
+    // RPC acceptance is not a terminal status. Only turn/completed or the
+    // subsequently verified history can tell either UI that it stopped.
+    run.stopping = true;
+    this.emit('runChanged');
+    const release = () => {
+      if (this.runs.get(id) === run && run.turn.status === 'inProgress') {
+        run.stopping = false;
+        this.emit('runChanged');
+      }
+    };
+    try {
+      await run.rpc.request('turn/interrupt', { threadId: id, turnId });
+      if (this.runs.get(id) === run && run.turn.status === 'inProgress') {
+        // If a terminal event never arrives, let the user retry explicitly.
+        run.stopTimer = setTimeout(release, 15000);
+        run.stopTimer.unref();
+      }
+    } catch (error) { release(); throw error; }
   }
 
   replyApproval(id, requestId, method, result) {

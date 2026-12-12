@@ -54,6 +54,6 @@ $taskClasspath = @((Join-Path $taskAndroidBuild 'intermediates\javac\debug\compi
 if ($LASTEXITCODE -ne 0) { throw 'Android 状态逻辑测试失败' }
 $taskOutput = Join-Path $taskRoot '.local\releases'
 New-Item -ItemType Directory -Force -Path $taskOutput | Out-Null
-$taskApk = if ($SideBySide) { 'codex-lan-plus-0.6.0-local.apk' } else { 'codex-lan-0.5.0.apk' }
+$taskApk = if ($SideBySide) { 'codex-lan-plus-0.7.0-local.apk' } else { 'codex-lan-0.5.0.apk' }
 Copy-Item -LiteralPath (Join-Path $taskAndroidBuild 'outputs\apk\debug\app-debug.apk') -Destination (Join-Path $taskOutput $taskApk) -Force
 Write-Output (Join-Path $taskOutput $taskApk)

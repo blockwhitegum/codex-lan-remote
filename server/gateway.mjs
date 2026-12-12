@@ -35,6 +35,7 @@ function reply(response, status, value) {
 export function createGateway({ tls, bridge, desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, now = Date.now }) {
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
   const syncWindows = new Map();
+  const consoleWindows = new Map();
   const selections=new Map();
   let pairingUntil = now() + pairingTtlMs;
   const attempts = new Map(); const idempotency = new Map(); const locks = new Map();
@@ -61,6 +62,62 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
     publishTimer.unref();
   };
   bridge.on('changed', changed);
+  function waitForChange(response) {
+    if (waiters.size >= 32) throw fail(429, '连接过多');
+    return new Promise(resolve => {
+      const done = () => { clearTimeout(timer); waiters.delete(done); response.off('close', done); resolve(); };
+      const timer = setTimeout(done, 20000); waiters.add(done); response.once('close', done);
+    });
+  }
+
+  // Only the authenticated loopback manager can supply the local principal.
+  // Both transports serialize mutations on the SAME thread and re-check the
+  // caller after acquiring the lock. A lost receipt never causes a replay.
+  const local = Symbol('local');
+  async function submit(principal, kind, input, id) {
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id)) throw fail(400, '缺少有效操作编号');
+    if (kind === 'new') {
+      if (input.fork !== undefined && typeof input.fork !== 'boolean') throw fail(400, '无效分支请求');
+      if (typeof input.baseThreadId !== 'string' || input.name !== undefined && (typeof input.name !== 'string' || input.name.length > 80)) throw fail(400, '请选择项目，会话名称最多 80 字符');
+    } else {
+      const allowed = principal === local ? ['start', 'steer', 'interrupt'] : ['start', 'steer', 'queue', 'queue-remove', 'interrupt', 'approve', 'model', 'answer'];
+      if (typeof input.threadId !== 'string' || !allowed.includes(input.op)) throw fail(400, '不支持的操作');
+      if (['start', 'steer', 'queue'].includes(input.op) && (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 16000)) throw fail(400, '消息应为 1–16000 字符');
+      if (['steer', 'interrupt'].includes(input.op) && (typeof input.turnId !== 'string' || !input.turnId)) throw fail(400, '请指定当前任务');
+      if (principal === local && input.op === 'start' && typeof input.expectedLastTurnId !== 'string') throw fail(400, '请核对最新轮次');
+      if (!bridge.snapshot().some(thread => thread.id === input.threadId)) throw fail(403, '聊天不在授权范围内');
+    }
+    const key = `${principal === local ? 'desktop' : principal}:${id}`;
+    const payloadHash = hash(JSON.stringify([kind, input]));
+    let operation = idempotency.get(key);
+    if (operation && operation.payloadHash !== payloadHash) throw fail(409, '操作编号已被其他请求使用');
+    if (!operation) {
+      if (idempotency.size >= 2000) throw fail(429, '操作缓存已满，请重启服务');
+      const threadId = kind === 'new' ? input.baseThreadId : input.threadId;
+      const prior = locks.get(threadId) || Promise.resolve();
+      const promise = prior.catch(() => {}).then(async () => {
+        if (bridge.closed) throw fail(409, '连接已重新启动，请重新同步');
+        if (principal !== local && !sessions.has(principal)) throw fail(401, '设备授权已撤销');
+        if (principal === local && (!bridge.client?.initialized || !bridge.client.isAppServer)) throw fail(409, '请使用 App Server 兼容模式');
+        if (kind === 'new') return bridge.createThread(input);
+        const action = { at: new Date().toISOString(), deviceName: principal === local ? '本机共享会话' : sessions.get(principal)?.name,
+          threadId, op: input.op, requestId: input.requestId, decision: input.decision };
+        try {
+          const result = await bridge.command(threadId, input);
+          server.emit('controlAction', { ...action, ok: true }); return result;
+        } catch (error) {
+          const code = error.code === 'WRITER_HELD' ? 'WRITER_HELD' : 'COMMAND_FAILED';
+          server.emit('controlAction', { ...action, ok: false, code }); throw error;
+        }
+      }).finally(() => { if (locks.get(threadId) === promise) locks.delete(threadId); });
+      operation = { payloadHash, promise };
+      idempotency.set(key, operation);
+      locks.set(threadId, promise);
+    }
+    try { return await operation.promise; }
+    catch (error) { error.status ??= 409; throw error; }
+  }
+
   const server = https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, async (request, response) => {
     try {
       // Native client only. Prevent browser-origin requests and CSRF pairing.
@@ -116,15 +173,10 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
         const threads = await bridge.catalog({ force: url.searchParams.get('refresh') === '1' });
         reply(response, 200, { threads, canCreateThreads: !!bridge.allowSelectedChats && !!bridge.chatCreator }); return;
       }
-      if(request.method==='POST'&&url.pathname==='/v1/threads/new'){
-        const input=await body(request),id=request.headers['idempotency-key'];
-        if(input.fork !== undefined && typeof input.fork !== 'boolean') throw fail(400, '无效分支请求');
-        if(typeof input.baseThreadId!=='string'||input.name!==undefined&&(typeof input.name!=='string'||input.name.length>80))throw fail(400,'请选择项目，会话名称最多 80 字符');
-        if(typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))throw fail(400,'缺少有效操作编号');
-        const key=`${sessionHash}:${id}`,payloadHash=hash(JSON.stringify({operation:'new-thread',...input}));let operation=idempotency.get(key);
-        if(operation&&operation.payloadHash!==payloadHash)throw fail(409,'操作编号已被其他请求使用');
-        if(!operation){if(idempotency.size>=2000)throw fail(429,'操作缓存已满，请重启服务');operation={payloadHash,promise:Promise.resolve().then(()=>{if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');return bridge.createThread(input);})};idempotency.set(key,operation);}
-        try{const created=await operation.promise;selections.set(sessionHash,created.id);reply(response,200,created);}catch(error){throw fail(error.status||409,error.message);}return;
+      if (request.method === 'POST' && url.pathname === '/v1/threads/new') {
+        const created = await submit(sessionHash, 'new', await body(request), request.headers['idempotency-key']);
+        selections.set(sessionHash, created.id);
+        reply(response, 200, created); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/history') {
         if(historyReads>=2)throw fail(429,'历史正在同步，请稍后重试');historyReads++;
@@ -157,11 +209,7 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
           throw fail(409, '服务已重启，请重新同步会话');
         }
         if (url.searchParams.get('after') === String(version) && (url.searchParams.get('delta') !== '1' || syncWindows.has(sessionHash))) {
-          if (waiters.size >= 32) throw fail(429, '连接过多');
-          await new Promise(resolve => {
-            const done = () => { clearTimeout(timer); waiters.delete(done); response.off('close', done); resolve(); };
-            const timer = setTimeout(done, 20000); waiters.add(done); response.once('close', done);
-          });
+          await waitForChange(response);
         }
         if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
         if (url.searchParams.get('delta') === '1') {
@@ -172,39 +220,10 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
         return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {
-        const input = await body(request);
-        if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'interrupt', 'approve', 'model', 'answer'].includes(input.op)) throw fail(400, '不支持的操作');
-        if (['start', 'steer','queue'].includes(input.op) && (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 16000)) throw fail(400, '消息应为 1–16000 字符');
-        if (!bridge.snapshot().some(thread => thread.id === input.threadId)) throw fail(403, '聊天不在授权范围内');
-        const id = request.headers['idempotency-key'];
-        if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id)) throw fail(400, '缺少有效操作编号');
-        const key = `${sessionHash}:${id}`;
-        const payloadHash = hash(JSON.stringify(input));
-        let operation = idempotency.get(key);
-        if (operation && operation.payloadHash !== payloadHash) throw fail(409, '操作编号已被其他请求使用');
-        if (!operation) {
-          if (idempotency.size >= 2000) throw fail(429, '操作缓存已满，请重启服务');
-          const prior = locks.get(input.threadId) || Promise.resolve();
-          operation = { payloadHash, promise: prior.catch(() => {}).then(async () => {
-            if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
-            const action = { at: new Date().toISOString(), deviceName: sessions.get(sessionHash)?.name,
-              threadId: input.threadId, op: input.op, requestId: input.requestId, decision: input.decision };
-            try {
-              const result = await bridge.command(input.threadId, input);
-              server.emit('controlAction', { ...action, ok: true }); return result;
-            } catch (error) {
-              const code = error.code === 'WRITER_HELD' ? 'WRITER_HELD' : 'COMMAND_FAILED';
-              server.emit('controlAction', { ...action, ok: false, code }); throw error;
-            }
-          }) };
-          idempotency.set(key, operation);
-          locks.set(input.threadId, operation.promise);
-          // Both success and failure stay cached: an uncertain mutation is not replayed.
-        }
-        try { reply(response, 200, await operation.promise); }
+        try { reply(response, 200, await submit(sessionHash, 'command', await body(request), request.headers['idempotency-key'])); }
         catch (error) {
           if (error.code === 'WRITER_HELD') { reply(response, 409, { error: error.message, code: error.code }); return; }
-          throw fail(error.status || 409, error.message);
+          throw error;
         }
         return;
       }
@@ -214,6 +233,32 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
   server.requestTimeout = 30000; server.headersTimeout = 10000; server.maxConnections = 40;
   server.on('close', () => { clearTimeout(publishTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
   return {
+    // In-process only. The HTTPS listener never accepts a local identity.
+    shared: {
+      instance: randomBytes(16).toString('hex'),
+      command: (input, id) => submit(local, 'command', input, id),
+      create: (input, id) => submit(local, 'new', input, id),
+      async state(threadId, after, response, view) {
+        if (after === version) await waitForChange(response);
+        if (bridge.closed) throw fail(409, '连接已重新启动，请重新同步');
+        const rows = bridge.snapshot();
+        const live = rows.filter(row => row.sharedTurn).map(({ id, name }) => ({ id, name }));
+        if (!threadId) return { version, live };
+        const selected = rows.find(row => row.id === threadId);
+        if (!selected) throw fail(409, '会话未订阅，请重新选择');
+        // One read cursor per tab/selection. An evicted baseline falls back
+        // to a full window, and cannot affect a phone's independent cursor.
+        const key = typeof view === 'string' && /^[a-f0-9-]{36}$/.test(view) ? view : null;
+        const prior = key && consoleWindows.get(key);
+        const { payload, baseline } = mobileStateWindow([selected], prior, version, String(after));
+        if (key) {
+          consoleWindows.delete(key);
+          if (consoleWindows.size >= 24) consoleWindows.delete(consoleWindows.keys().next().value);
+          consoleWindows.set(key, baseline);
+        }
+        return { version, live, sync: payload.sync, baseVersion: payload.baseVersion, thread: payload.threads[0] };
+      },
+    },
     createListener() { return https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, server.listeners('request')[0]); },
     server,
     get pairingCode() { return pairingCode; },

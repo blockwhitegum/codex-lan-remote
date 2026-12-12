@@ -7,7 +7,11 @@ import { promisify } from 'node:util';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { X509Certificate } from 'node:crypto';
+import { X509Certificate, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { createManager } from '../desktop/manager.mjs';
+import { GatewayRuntime } from '../desktop/runtime.mjs';
+import { AppServerClient } from '../server/app-server-client.mjs';
 import { createGateway } from '../server/gateway.mjs';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
 import { gunzipSync } from 'node:zlib';
@@ -73,7 +77,7 @@ test('account quota is available only to paired clients',async t=>{
   assert.equal(response.status,200);assert.equal(response.data.primary.remainingPercent,60);
 });
 async function fixture(t, options = {}) {
-  const bridge = new FakeBridge(); const saved = [];
+  const bridge = options.bridge || new FakeBridge(); const saved = [];
   const gateway = createGateway({ tls, bridge, deviceId: 'test-device', pairingCode: 'test-pairing-code', saveDevices: async value => saved.push(structuredClone(value)), ...options });
   gateway.server.listen(0, '127.0.0.1'); await once(gateway.server, 'listening');
   t.after(async () => { gateway.server.closeAllConnections(); await new Promise(resolve => gateway.server.close(resolve)); });
@@ -277,4 +281,140 @@ test('a desktop queue submission keeps one receipt across concurrent retries and
   assert.equal((await submit()).status, 409);
   assert.equal((await submit()).status, 409);
   assert.equal(f.bridge.count, 2);
+});
+
+async function sharedFixture(t, bridge) {
+  const f = await fixture(t, { bridge });
+  const runtime = new GatewayRuntime(directory);
+  runtime.active = { bridge, gateway: f.gateway, config: {}, servers: [] };
+  const manager = await createManager({ root: directory, port: 0, assets: fileURLToPath(new URL('../desktop/web/', import.meta.url)),
+    runtime, easytier: { stop: async () => {}, status: () => ({}) }, store: { public: async () => ({}) } });
+  t.after(async () => { runtime.active = null; await manager.close(); });
+  let instance;
+  const pc = async (route, input = {}, key = randomUUID(), extra = {}) => {
+    const response = await fetch(new URL('/api/shared/' + route, manager.url), { method: 'POST',
+      headers: { authorization: 'Bearer ' + manager.token, 'content-type': 'application/json', 'idempotency-key': key, ...extra },
+      body: JSON.stringify({ instance, ...input }), signal: AbortSignal.timeout(30000) });
+    const data = await response.json();
+    if (route === 'catalog' && response.ok) instance = data.instance;
+    return { status: response.status, data };
+  };
+  const auth = { authorization: 'Bearer ' + await f.pair() };
+  const mobile = (payload, key = randomUUID()) => f.request('POST', '/v1/command', payload, { ...auth, 'idempotency-key': key });
+  const mobileState = async id => (await f.request('GET', '/v1/state?threadId=' + id, undefined, auth)).data.threads.find(row => row.id === id);
+  return { ...f, pc, manager, runtime, mobile, mobileState, auth };
+}
+
+test('loopback console is authenticated, scoped to the current gateway and not a generic RPC proxy', async t => {
+  const bridge = new FakeBridge();
+  bridge.client = { initialized: true, isAppServer: true };
+  const { pc, manager, request, auth } = await sharedFixture(t, bridge);
+  for (const path of ['/chat.html', '/chat.js', '/chat.css']) {
+    const response = await fetch(new URL(path, manager.url));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.ok(!(await response.text()).includes(manager.token));
+  }
+  assert.equal((await pc('catalog', {}, randomUUID(), { authorization: '' })).status, 401);
+  assert.equal((await pc('catalog', {}, randomUUID(), { origin: 'https://elsewhere.invalid' })).status, 403);
+  assert.equal((await request('POST', '/api/shared/command', {}, auth)).status, 404);
+  assert.equal((await pc('catalog')).status, 200);
+  const send = { op: 'start', threadId: 'allowed-chat', text: 'test', expectedLastTurnId: '' };
+  assert.equal((await pc('select', { threadId: 'allowed-chat', instance: 'expired' })).status, 409);
+  assert.equal((await pc('state', { threadId: 'unknown' })).status, 409);
+  assert.equal((await pc('command', { ...send, threadId: 'outside' })).status, 403);
+  for (const op of ['thread/resume', 'queue', 'model', 'approve', 'steer', 'interrupt']) {
+    assert.equal((await pc('command', { ...send, op })).status, 400);
+  }
+  assert.equal((await pc('command', { ...send, expectedLastTurnId: undefined })).status, 400);
+  assert.equal((await pc('command', send, 'bad')).status, 400);
+  assert.equal(bridge.count, 0);
+});
+
+test('both transports share per-thread locks, but not credentials or replay keys', async t => {
+  const bridge = new FakeBridge();
+  bridge.client = { initialized: true, isAppServer: true };
+  const { pc, mobile, gateway } = await sharedFixture(t, bridge);
+  await pc('catalog');
+  let pending = 0, max = 0;
+  const events = [];
+  gateway.server.on('controlAction', event => events.push(event));
+  const command = bridge.command.bind(bridge);
+  bridge.command = async (...args) => {
+    pending++; max = Math.max(max, pending);
+    try { return await command(...args); } finally { pending--; }
+  };
+  const payload = { threadId: 'allowed-chat', op: 'start', text: 'private prompt', expectedLastTurnId: '' };
+  const key = randomUUID();
+  const results = await Promise.all([pc('command', payload, key), pc('command', payload, key), mobile(payload, key)]);
+  assert.deepEqual(results.map(result => result.status), [200, 200, 200]);
+  assert.equal(max, 1); assert.equal(bridge.count, 2);
+  assert.equal((await pc('command', { ...payload, text: 'other' }, key)).status, 409);
+  assert.equal(events.length, 2); assert.doesNotMatch(JSON.stringify(events), /private prompt/);
+  let failures = 0;
+  bridge.command = async () => { failures++; throw Object.assign(Error('held'), { code: 'WRITER_HELD' }); };
+  const failedKey = randomUUID();
+  for (let i = 0; i < 2; i++) assert.equal((await pc('command', payload, failedKey)).data.code, 'WRITER_HELD');
+  assert.equal(failures, 1);
+});
+
+test('PC and phone stop only the shared live turn, never a saved desktop activity or the next turn', async t => {
+  const threadId = 'shared-test';
+  const client = new AppServerClient({ controlThreadIds: [threadId] });
+  client.connect = async () => { client.initialized = true; };
+  client.followThread = async () => {};
+  const bridge = new DesktopBridge([{ id: threadId }], { clientFactory: () => client });
+  await bridge.connect(); t.after(() => bridge.close());
+  const { pc, mobile, mobileState, runtime } = await sharedFixture(t, bridge);
+  await pc('catalog');
+  client.emit('savedState', { conversationId: threadId, turns: [{id:'old',status:'inProgress'}], ready:false, syncStatus:'desktopBusy', revision:1 });
+  for (const op of ['steer','interrupt']) {
+    const request = { op, threadId, turnId: 'old', text: 'test' };
+    assert.equal((await pc('command', request)).status, 409);
+    assert.equal((await mobile(request)).status, 409);
+  }
+  const calls = [];
+  const run = { id: threadId, items: new Map(), approvals: new Map(), rpc: { close() {}, async request(method, params) {
+    calls.push({ method, params }); return method === 'turn/steer' ? { turnId: params.expectedTurnId } : {};
+  } } };
+  client.runs.set(threadId, run);
+  const turnId = 'live';
+  client.onMessage(run, { method: 'turn/started', params: { threadId, turn: { id: turnId, status: 'inProgress' } } });
+  const view = randomUUID();
+  const state = (await pc('select', { threadId, view })).data;
+  assert.equal(state.thread.sharedTurn, true); assert.equal(state.live[0].id, threadId);
+  const lobby = (await pc('activity')).data;
+  assert.equal(lobby.live[0].id, threadId); assert.equal(lobby.thread, undefined);
+  assert.equal((await mobileState(threadId)).activeTurnId, turnId);
+  await assert.rejects(runtime.stop(), /共享任务/);
+  const steer = { threadId, turnId, op: 'steer', text: 'supplement' };
+  assert.equal((await mobile({ ...steer, turnId: undefined })).status, 400);
+  assert.equal((await pc('command', { ...steer, turnId: 'old' })).status, 409);
+  assert.equal((await mobile(steer)).status, 200);
+  const poll = pc('state', { threadId, view, after: state.version });
+  assert.equal((await pc('command', { threadId, turnId, op: 'interrupt' })).status, 200);
+  const changed = (await poll).data;
+  assert.equal(changed.thread.interruptPending, true);
+  assert.equal(changed.sync, 'delta'); assert.equal(changed.baseVersion, state.version);
+  assert.deepEqual(changed.thread.turns, []);
+  assert.equal((await pc('state', { threadId, view: randomUUID(), after: state.version })).data.sync, 'full');
+  assert.equal((await mobileState(threadId)).activeTurnId, turnId);
+  assert.equal((await mobile(steer)).status, 409);
+  assert.equal((await mobile({ threadId, turnId, op: 'interrupt' })).status, 409);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].params.expectedTurnId, turnId);
+  assert.deepEqual(calls[1], { method: 'turn/interrupt', params: { threadId, turnId } });
+  client.onMessage(run, { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'interrupted' } } });
+  clearTimeout(run.finishTimer);
+  const done = await mobileState(threadId);
+  assert.equal(done.activeTurnId, ''); assert.equal(done.interruptPending, false);
+  assert.equal(done.turns.at(-1).status, 'interrupted');
+  assert.equal((await pc('command', steer)).status, 409);
+});
+
+// Opt in with the installed desktop binary. The exercise never needs live model
+// credentials, a real chat, a LAN interface, or a running desktop application.
+if (process.env.CODEX_LAN_TEST_BINARY) test('installed desktop server: bidirectional same-turn steer and interrupt over both HTTP transports', { timeout: 90000 }, async t => {
+  const { verifySharedControl } = await import('./shared-control.fixture.mjs');
+  await verifySharedControl(t, sharedFixture);
 });

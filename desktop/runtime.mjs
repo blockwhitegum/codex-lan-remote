@@ -70,12 +70,15 @@ export class GatewayRuntime {
     if (!this.identity) await this.prepareIdentity();
     const prior = this.active;
     if (prior && JSON.stringify(prior.config) === JSON.stringify(config)) return this.status();
+    this.assertIdle();
     if (prior && prior.config.port === config.port) {
       await this.stop();
       try { this.active = await this.candidate(config); }
       catch (error) { this.active = await this.candidate(prior.config).catch(() => null); throw error; }
     } else {
-      const next = await this.candidate(config); await this.stop(); this.active = next;
+      const next = await this.candidate(config);
+      try { await this.stop(); } catch (error) { await this.closeCandidate(next); throw error; }
+      this.active = next;
     }
     return this.status();
   }
@@ -96,9 +99,19 @@ export class GatewayRuntime {
     const gateway = this.active.gateway; if (rotate) gateway.rotatePairing();
     return { address: this.status().address, fingerprint: this.identity.fingerprint, code: gateway.pairingCode, expiresAt: new Date(gateway.pairingUntil).toISOString() };
   }
+  assertIdle() {
+    const client = this.active?.bridge.client;
+    if (client?.runs?.size || client?.queueWrites?.size || this.active?.bridge.pendingCreations) {
+      throw Error('共享任务仍在处理，请等待完成或先在会话中停止当前任务');
+    }
+  }
   async stop() {
     const active = this.active; if (!active) return;
-    this.active = null; active.bridge.close();
+    this.assertIdle();
+    this.active = null; await this.closeCandidate(active);
+  }
+  async closeCandidate(active) {
+    active.bridge.close();
     await Promise.all(active.servers.map(server=>{server.closeAllConnections();return new Promise(resolve=>server.close(resolve));}));
   }
 }

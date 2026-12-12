@@ -72,7 +72,7 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       const origin = `http://127.0.0.1:${server.address().port}`;
       if (request.headers.host !== new URL(origin).host || (request.headers.origin && request.headers.origin !== origin)) throw fail(403, '仅允许本机设置页面');
       const url = new URL(request.url, origin);
-      if (request.method === 'GET' && ['/', '/app.js', '/style.css', '/qrcode.js'].includes(url.pathname)) {
+      if (request.method === 'GET' && ['/', '/app.js', '/style.css', '/qrcode.js', '/chat.html', '/chat.js', '/chat.css'].includes(url.pathname)) {
         const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
         reply(200, await readFile(join(assets, name), 'utf8'), name.endsWith('.html') ? 'text/html; charset=utf-8' : name.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8'); return;
       }
@@ -84,6 +84,39 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       for await (const chunk of request) { size += chunk.length; if (size > 65536) throw fail(413, '配置过大'); chunks.push(chunk); }
       let input; try { input = JSON.parse(Buffer.concat(chunks)); } catch { throw fail(400, '配置格式无效'); }
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail(400, '配置格式无效');
+      // A transcript long poll must not hold the settings mutation queue, or
+      // block a stop command. Commands share the phone's per-chat dispatcher.
+      if (url.pathname.startsWith('/api/shared/')) {
+        const active = runtime.active;
+        if (!active) throw fail(409, '请先在连接设置中启用手机连接');
+        const { bridge, gateway: { shared } } = active;
+        if (!bridge.client?.initialized) throw fail(409, '正在连接 Codex，请稍后刷新');
+        if (!bridge.client.isAppServer) throw fail(409, '原生桌面接口已连接，请直接在 Codex 和手机上操作');
+        const route = url.pathname.slice('/api/shared/'.length);
+        if (route !== 'catalog' && input.instance !== shared.instance) throw fail(409, '连接已变化，请刷新会话列表');
+        const { threadId, after, baseThreadId, name, fork, op, text, turnId, expectedLastTurnId } = input;
+        const key = request.headers['idempotency-key'];
+        let result;
+        if (route === 'catalog') {
+          const rows = await bridge.catalog({ force: input.refresh === true });
+          result = { instance: shared.instance, canCreate: !!bridge.allowSelectedChats && !!bridge.chatCreator,
+            threads: rows.map(({ id, name, groupName }) => ({ id, name, groupName })),
+            activeIds: bridge.snapshot().filter(row => row.sharedTurn).map(row => row.id) };
+        } else if (route === 'new') {
+          result = await shared.create({ baseThreadId, name, fork }, key);
+        } else if (route === 'command') {
+          result = await shared.command({ threadId, op, text, turnId, expectedLastTurnId }, key);
+        } else if (route === 'activity') {
+          result = await shared.state(null, after, response);
+        } else if (route === 'select' || route === 'state') {
+          if (!threadId || typeof threadId !== 'string') throw fail(400, '请选择会话');
+          if (route === 'select') await bridge.openThread(threadId);
+          result = await shared.state(threadId, route === 'state' ? after : undefined, response, input.view);
+        } else throw fail(404, '接口不存在');
+        if (active !== runtime.active) throw fail(409, '连接已变化，请刷新会话列表');
+        if (!response.destroyed) reply(200, result);
+        return;
+      }
       const operation = mutation.catch(() => {}).then(async () => {
         if (url.pathname === '/api/config') { const value = await store.save(input); cancelRestore(); await syncAutoStart(root); record('连接配置已保存，点击应用并启动后生效'); return value; }
         if (url.pathname === '/api/start') { cancelRestore(); return start(); }
@@ -110,7 +143,7 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
         }
         if (url.pathname === '/api/revoke') { if (!runtime.active) throw Error('服务尚未运行'); const value = await runtime.active.gateway.revokeDevice(input.id); record('已撤销一台手机的授权'); return value; }
         if (url.pathname === '/api/easytier-stop') { cancelRestore(); if (runtime.active?.config.mode === 'bundled') await runtime.stop(); await easytier.stop(); record('受管 EasyTier 已停止'); return status(); }
-        if (url.pathname === '/api/shutdown') { cancelRestore(); setTimeout(onShutdown, 100); return { stopping: true }; }
+        if (url.pathname === '/api/shutdown') { runtime.assertIdle?.(); cancelRestore(); setTimeout(onShutdown, 100); return { stopping: true }; }
         if (url.pathname === '/api/elevate') {
           const script = fileURLToPath(new URL('../scripts/start-desktop-plugin.ps1', import.meta.url));
           const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Administrator', '-DataDirectory', root], { windowsHide: true, stdio: 'ignore' });
@@ -119,7 +152,7 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
         throw fail(404, '接口不存在');
       });
       mutation = operation; reply(200, await operation);
-    } catch (error) { reply(error.status || 400, { error: error.message }); }
+    } catch (error) { if (!response.destroyed) reply(error.status || 400, { error: error.message, ...(error.code === 'WRITER_HELD' ? { code: error.code } : {}) }); }
   });
   server.maxConnections = 20; server.requestTimeout = 30000; server.headersTimeout = 10000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });

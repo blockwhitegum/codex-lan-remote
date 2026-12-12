@@ -60,6 +60,7 @@ export class DesktopBridge extends EventEmitter {
     for (const entry of this.entries.values()) {
       if (entry.writable && !options.controlThreadIds.includes(entry.id)) client.enableThreadControl?.(entry.id);
     }
+    client.on('runChanged', () => { if (generation === this.generation && !this.closed) this.emit('changed'); });
     client.on('savedState', ({ conversationId, turns, cwd, ready, revision, syncStatus, desktopActivity, queueVerified }) => {
       const entry = this.entries.get(conversationId);
       if (!entry || generation !== this.generation) return;
@@ -147,7 +148,7 @@ export class DesktopBridge extends EventEmitter {
     }
     const cwd = entry?.store.state?.cwd || this.historyReader?.threadDirectories?.get(baseThreadId);
     if (!cwd) throw Error('当前会话工作目录未就绪，请选择其他项目');
-    const title = (fork ? '手机分支 · ' + base.name : typeof name === 'string' ? name.trim() : '').slice(0, 80);
+    const title = (fork ? '分支 · ' + base.name : typeof name === 'string' ? name.trim() : '').slice(0, 80);
     this.reserveSlot();
     // Keep this slot reserved while the creator is waiting on the desktop.
     // Another phone may select or create a chat before that RPC finishes.
@@ -267,6 +268,8 @@ export class DesktopBridge extends EventEmitter {
     return [...this.entries.values()].map(entry => {
       const state = entry.store.state;
       const liveTurn=entry.ready?activeTurn(state):null;
+      const run = this.client?.isAppServer && this.client.runs?.get(entry.id);
+      const sharedTurn = !!(liveTurn && run?.turn?.id === liveTurn.turnId && run.turn.status === 'inProgress');
       const summary = summarizeThread(state);
       const turns = new Map((entry.history || []).map(turn => [turn.id, turn]));
       for (const turn of summary.turns) {
@@ -301,6 +304,8 @@ export class DesktopBridge extends EventEmitter {
         // Use an empty string on the wire: Android JSONObject.optString coerces
         // JSON null into the nonempty string "null" (unlike JSON-java on the JVM).
         activeTurnId: liveTurn?.turnId ?? '',
+        sharedTurn, interruptPending: sharedTurn && !!run.stopping,
+        runTransition: !!run && !sharedTurn,
         revision: entry.store.revision, runtimeStatus: summary.runtimeStatus || 'unavailable',
         turns: [...turns.values()].slice(-50),
         questions: entry.ready ? pendingQuestions(state).map(q => ({ ...q, submitting: entry.consumed.has(JSON.stringify(['question', q.turnId, q.id])) })) : [],
@@ -387,8 +392,8 @@ export class DesktopBridge extends EventEmitter {
       }
     } else if (command.op === 'steer') {
       if (!active) throw new Error('没有正在执行的任务');
-      if (command.turnId && command.turnId !== active.turnId) throw Error('任务已变化，请核对后重新发送');
-      await this.client.steerTurn(threadId, command.text, { ownerId: entry.owner, cwd: state.cwd });
+      if (!command.turnId || command.turnId !== active.turnId) throw Error('任务已变化，请核对后重新发送');
+      await this.client.steerTurn(threadId, command.text, { ownerId: entry.owner, cwd: state.cwd, expectedTurnId: command.turnId });
     } else if (command.op === 'interrupt') {
       if (!active || command.turnId !== active.turnId) throw new Error('任务已变化，请刷新后重试');
       await this.client.interruptTurn(threadId, active.turnId, entry.owner);
@@ -403,7 +408,7 @@ export class DesktopBridge extends EventEmitter {
       if (request.kind === 'native') await this.client.replyUserInput(threadId, request.id, answers, entry.owner);
       else {
         const replies = request.questions.map(q => ({ questionItemId: q.id, question: q.title, answer: answers[q.id].answers[0] }));
-        await this.client.steerTurn(threadId, '<send_user_message_question_reply>\n' + JSON.stringify(replies) + '\n</send_user_message_question_reply>', { ownerId: entry.owner, cwd: state.cwd });
+        await this.client.steerTurn(threadId, '<send_user_message_question_reply>\n' + JSON.stringify(replies) + '\n</send_user_message_question_reply>', { ownerId: entry.owner, cwd: state.cwd, expectedTurnId: request.turnId });
       }
       this.emit('changed');
     } else if (command.op === 'approve') {

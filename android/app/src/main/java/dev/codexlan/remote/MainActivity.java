@@ -88,6 +88,7 @@ public final class MainActivity extends Activity {
     private final java.util.Map<String,String> secretQuestionDrafts=new java.util.HashMap<>();
     private final java.util.Set<String> expandedTools = new java.util.HashSet<>();
     private final java.util.Map<String, String> drafts = new java.util.HashMap<>();
+    private final android.os.Bundle draftTargets = new android.os.Bundle();
     private final SentMessages sentMessages=new SentMessages();
     private JSONObject currentThread;
     private TranscriptListView scroll;
@@ -154,7 +155,7 @@ public final class MainActivity extends Activity {
     private JSONObject currentState;
     private String selectedThreadId = "";
     private Button selectChat;
-    private TextView queueChip;
+    private TextView queueChip, stopTask;
     private TextView sendModeChoice;
     private final java.util.Map<String, String> sendErrors = new java.util.HashMap<>();
     private final java.util.Set<String> occupied = new java.util.HashSet<>();
@@ -204,6 +205,7 @@ public final class MainActivity extends Activity {
         selectedThreadId = getIntent().getStringExtra("threadId") == null ? (api == null ? "" : getPreferences(MODE_PRIVATE).getString("selected:" + api.fingerprint, "")) : getIntent().getStringExtra("threadId");
         if (state != null) {
             selectedThreadId = state.getString("selectedChat", selectedThreadId);
+            if (state.getBundle("draftTargets") != null) draftTargets.putAll(state.getBundle("draftTargets"));
             java.util.ArrayList<String> ids = state.getStringArrayList("draftIds"), values = state.getStringArrayList("draftValues");
             if(ids != null && values != null) for(int i=0;i<Math.min(ids.size(),values.size());i++)drafts.put(ids.get(i),values.get(i));
         }
@@ -438,6 +440,13 @@ public final class MainActivity extends Activity {
         LinearLayout controls=new LinearLayout(this);controls.setGravity(android.view.Gravity.CENTER_VERTICAL);
         modelChoice=powerText("选择模型  ⌄",12,muted);modelChoice.setTextIsSelectable(false);modelChoice.setSingleLine(true);modelChoice.setEllipsize(android.text.TextUtils.TruncateAt.END);modelChoice.setPadding(dp(10),dp(10),dp(4),dp(10));modelChoice.setContentDescription("选择模型与思考强度");modelChoice.setOnClickListener(v->modelDialog());controls.addView(modelChoice,new LinearLayout.LayoutParams(0,dp(48),1));
         sendModeChoice=text("排队  ⌄",12,foreground);sendModeChoice.setTextIsSelectable(false);sendModeChoice.setGravity(android.view.Gravity.CENTER);sendModeChoice.setPadding(dp(8),0,dp(8),0);sendModeChoice.setOnClickListener(v->chooseSendMode());controls.addView(sendModeChoice,new LinearLayout.LayoutParams(dp(76),dp(48)));
+        stopTask = text("■  停止任务", 12, palette.dark ? 0xffffbaa9 : 0xffa03221);
+        stopTask.setTextIsSelectable(false);
+        stopTask.setGravity(android.view.Gravity.CENTER);
+        stopTask.setContentDescription("停止当前任务，保留草稿");
+        stopTask.setVisibility(View.GONE);
+        stopTask.setOnClickListener(v -> confirmStop());
+        controls.addView(stopTask, new LinearLayout.LayoutParams(dp(88),dp(48)));
         send = icon("send","发送消息",true); controls.addView(send,new LinearLayout.LayoutParams(dp(44),dp(44))); dock.addView(controls);root.addView(dock);
         send.setOnLongClickListener(v->{if(speechInput!=null&&speechInput.running())speechInput.stop();else if(composer.getText().toString().trim().isEmpty())beginVoiceInput();else toast("点击发送消息");return true;});
         sendStatus = text("正在同步聊天状态…", 11, muted); sendStatus.setGravity(android.view.Gravity.CENTER); sendStatus.setTextIsSelectable(false); root.addView(sendStatus);
@@ -450,11 +459,23 @@ public final class MainActivity extends Activity {
         send.setOnClickListener(view -> {
             if(speechInput!=null&&speechInput.running()){if(composer.getText().toString().trim().isEmpty()){speechInput.stop();return;}cancelVoice();}
             String action=composerAction();
-            if("interrupt".equals(action)){try{command(new JSONObject().put("op","interrupt").put("turnId",MobileState.activeTurnId(currentThread)),false);}catch(Exception e){toast(error(e));}}
+            if ("interrupt".equals(action)) confirmStop();
             else if(!"none".equals(action))submit(action);
             else if(composer.getText().toString().trim().isEmpty()&&!isSending())toast("长按按钮，语音输入");
         });
-        composer.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int start,int before,int count){if(!voiceUpdating&&speechInput!=null&&speechInput.running())cancelVoice();setButtons(currentThread!=null&&currentThread.optBoolean("ready"));}public void afterTextChanged(android.text.Editable e){}});
+        composer.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int a,int c,int f) {}
+            public void afterTextChanged(android.text.Editable e) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {
+                if (!voiceUpdating && speechInput != null && speechInput.running()) cancelVoice();
+                if (s.toString().trim().isEmpty()) draftTargets.remove(selectedThreadId);
+                else if (!draftTargets.containsKey(selectedThreadId) && currentThread != null && currentThread.optBoolean("ready")
+                        && !currentThread.optBoolean("metadataOnly") && selectedThreadId.equals(currentThread.optString("id"))) {
+                    draftTargets.putString(selectedThreadId, MobileState.draftTarget(currentThread));
+                }
+                setButtons(currentThread != null && currentThread.optBoolean("ready"));
+            }
+        });
         setButtons(false);
         RemoteApi client = api;
         worker.execute(() -> {
@@ -463,6 +484,27 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> { if (api != client || isDestroyed() || (currentState != null && currentState.optBoolean("online"))) return; try { render(cached); } catch (Exception ignored) {} });
             } catch (Exception error) { runOnUiThread(() -> { if (api == client) status.setText("本地缓存读取失败，将重新同步电脑历史"); }); }
         });
+    }
+    private void confirmStop() {
+        final RemoteApi original = api;
+        final String chat = selectedThreadId, turn = MobileState.activeTurnId(currentThread);
+        if (original == null || !MobileState.canControlTurn(currentState, currentThread, chat, turn, isSending())) {
+            toast("当前任务不可控制，请先同步"); return;
+        }
+        new AlertDialog.Builder(this).setTitle("停止当前任务？")
+            .setMessage("仅中断「" + selectChat.getText() + "」的当前轮次，保留输入框草稿。不会关闭电脑上的 Codex，也不会撤回已经执行的操作。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("停止任务", (dialog, which) -> {
+                if (isDestroyed() || isFinishing() || original != api || !chat.equals(selectedThreadId) ||
+                    !MobileState.canControlTurn(currentState, currentThread, chat, turn, isSending())) {
+                    toast("会话或任务已变化，未发送停止请求"); return;
+                }
+                try {
+                    command(new JSONObject().put("op", "interrupt").put("threadId", chat).put("turnId", turn), false,
+                        () -> { if (visible && chat.equals(selectedThreadId) && turn.equals(MobileState.activeTurnId(currentThread)))
+                            toast("已请求停止，等待本轮结束"); });
+                } catch (Exception e) { toast(error(e)); }
+            }).show();
     }
     private void submit(String operation) {
         boolean desktopQueue = "queue".equals(operation) && MobileState.desktopQueueMode(currentState, currentThread);
@@ -475,10 +517,33 @@ public final class MainActivity extends Activity {
             confirmDesktopQueue(selectedThreadId, value, MobileState.lastTurnId(currentThread), false);
             return;
         }
+        String chat = selectedThreadId, target = MobileState.draftTarget(currentThread);
+        if (("steer".equals(operation) || "start".equals(operation)) && !target.equals(draftTargets.getString(chat, target))) {
+            RemoteApi original = api;
+            boolean steer = "steer".equals(operation);
+            new AlertDialog.Builder(this).setTitle("会话进度已变化")
+                .setMessage(steer ? "将这份草稿插入现在正在执行的任务？" : "之前的任务已结束，发送这份草稿会开始新一轮。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton(steer ? "即时插话" : "开始新一轮", (d,w) -> {
+                    if (original != api || !chat.equals(selectedThreadId) || !target.equals(MobileState.draftTarget(currentThread))
+                        || !value.equals(composer.getText().toString()) || !operation.equals(composerAction())) {
+                        toast("会话或草稿已变化，请核对后重试"); return;
+                    }
+                    draftTargets.putString(chat, target);
+                    submit(operation);
+                }).show();
+            return;
+        }
         try {
             JSONObject request = new JSONObject().put("op", operation).put("text", value);
             if ("start".equals(operation)) request.put("expectedLastTurnId", MobileState.lastTurnId(currentThread));
-            if ("steer".equals(operation)) request.put("turnId", MobileState.activeTurnId(currentThread));
+            if ("steer".equals(operation)) {
+                String turn = MobileState.activeTurnId(currentThread);
+                if (!MobileState.canControlTurn(currentState, currentThread, selectedThreadId, turn, isSending())) {
+                    toast("当前任务已变化，请先同步"); return;
+                }
+                request.put("turnId", turn);
+            }
             command(request, true);
         } catch (Exception e) { toast(error(e)); }
     }
@@ -522,13 +587,16 @@ public final class MainActivity extends Activity {
                 channel.call("POST", "/v1/command", payload, id);
                 runOnUiThread(() -> { if (!isDestroyed() && client == api) {
                     occupied.remove(chat);
-                    if(clearComposer&&("start".equals(payload.optString("op"))||"steer".equals(payload.optString("op")))){sentMessages.accepted(chat,id,payload.optString("text"),before);if(chat.equals(selectedThreadId)){renderRevision++;scheduleRows();}}
+                    if (clearComposer && ("start".equals(payload.optString("op")) || "steer".equals(payload.optString("op")))) {
+                        sentMessages.accepted(chat, id, payload.optString("text"), before, payload.optString("turnId"));
+                        if (chat.equals(selectedThreadId)) { renderRevision++; scheduleRows(); }
+                    }
                     if (clearComposer) {
                         // A successful response can arrive after switching chats.
                         // Clear only the submitted draft, never a newer edit.
                         if (chat.equals(selectedThreadId) && composer.getText().toString().equals(textBefore)) {
                             composer.setText(""); drafts.remove(chat);
-                        } else if (textBefore.equals(drafts.get(chat))) drafts.remove(chat);
+                        } else if (!chat.equals(selectedThreadId) && textBefore.equals(drafts.get(chat))) { drafts.remove(chat); draftTargets.remove(chat); }
                     }
                     if("model".equals(payload.optString("op"))){JSONObject cached=modelCache.get(modelCacheKey(client,payload.optString("threadId")));if(cached!=null)try{cached.put("current",new JSONObject().put("model",payload.optString("model")).put("effort",payload.optString("effort")).put("serviceTier",payload.optString("serviceTier",cached.optJSONObject("current")==null?"default":cached.optJSONObject("current").optString("serviceTier","default"))));}catch(Exception ignored){}}
                     if(confirmed!=null)confirmed.run();
@@ -574,6 +642,9 @@ public final class MainActivity extends Activity {
         boolean dictating = speechInput != null && speechInput.running();
         boolean empty = composer.getText().toString().trim().isEmpty();
         boolean stop = "interrupt".equals(action) && !dictating;
+        // Keep stop reachable while the main button is sending a draft or recording voice.
+        boolean showStop = active && (!empty || dictating) && ready;
+        stopTask.setVisibility(showStop ? View.VISIBLE : View.GONE);
         boolean voice = empty && !stop && !isSending();
         boolean held = occupied.contains(selectedThreadId);
         boolean canFork = currentThread != null && currentThread.optBoolean("canFork") && !isSending()
@@ -581,12 +652,12 @@ public final class MainActivity extends Activity {
             && !currentThread.optBoolean("metadataOnly") && (held || "historyOnly".equals(currentThread.optString("syncStatus")));
         forkChoice.setVisibility(canFork ? View.VISIBLE : View.GONE);
         forkChoice.setText(held ? "桌面正在占用 · 在手机新建分支  ›" : "保留历史，在新分支继续  ›");
-        composer.setHint(desktopQueue ? "给原会话排队发消息" : active && !queueSupported ? "补充当前任务的指令" : "给 Codex 发消息");
+        composer.setHint(desktopQueue ? "给原会话排队发消息" : active && !queueSupported ? "即时插话，补充当前任务的指令" : "给 Codex 发消息");
         send.setEnabled((ready && !"none".equals(action)) || voice || dictating);
         send.setAlpha(send.isEnabled() ? 1f : .35f);
         send.setBackground(rounded(stop ? foreground : (palette.dark ? 0xff197c68 : 0xff106b56),22));
         UiIcon image=new UiIcon(stop?"stop":voice?"voice":"send",stop?background:Color.WHITE);image.setBounds(0,0,dp(20),dp(20));send.setCompoundDrawables(image,null,null,null);
-        send.setContentDescription(dictating&&empty?"正在语音输入，点击结束":isSending()?"正在提交":stop?"停止当前回复，长按语音输入":voice?"语音输入，长按开始":"queue".equals(action)?"排队发送":"steer".equals(action)?"插话发送":"发送消息");
+        send.setContentDescription(dictating&&empty?"正在语音输入，点击结束":isSending()?"正在提交":stop?"停止当前回复，长按语音输入":voice?"语音输入，长按开始":"queue".equals(action)?"排队发送":"steer".equals(action)?"即时插话":"发送消息");
         JSONArray queued = currentThread == null ? null : currentThread.optJSONArray("queuedMessages");
         if (queueChip != null) {
             int count = queued == null ? 0 : queued.length();
@@ -599,10 +670,11 @@ public final class MainActivity extends Activity {
         String hint;
         if (dictating && !voiceStatus.isEmpty()) hint=voiceStatus;
         else if (isSending()) hint="正在提交，等待电脑确认…";
+        else if (currentThread != null && (currentThread.optBoolean("interruptPending") || currentThread.optBoolean("runTransition"))) hint=reason;
         else if (problem != null) hint=problem + " · 点此同步";
         else if (desktopQueue) hint="发送到电脑原会话 · 排队执行，不打断当前任务";
         else if (!reason.isEmpty()) hint=reason + " · 点此同步";
-        else if (active) hint=stop ? "正在回复 · 点方形按钮停止" : "queue".equals(action) ? "任务结束后按顺序发送" : "立即插话 · 补充到当前任务";
+        else if (active) hint=stop ? "输入文字即时插话 · 点方形按钮停止" : "queue".equals(action) ? "任务结束后按顺序发送" : "立即插话 · 补充到当前任务";
         else hint="queue".equals(action) ? "消息将加入现有队列" : "长按语音输入 · 点击此处重新同步";
         sendStatus.setTextColor(problem == null ? muted : palette.dark ? 0xffffba91 : 0xff974218);
         sendStatus.setText(hint);
@@ -664,7 +736,8 @@ public final class MainActivity extends Activity {
         }
         selectChat.setText(title);
         status.setText(!state.optBoolean("online") ? "离线 · 显示本地保存记录 · " + SessionService.message
-            : currentThread.optBoolean("ready") ? (currentThread.optJSONArray("approvals")!=null&&currentThread.optJSONArray("approvals").length()>0?"等待审批":currentThread.optJSONArray("questions")!=null&&currentThread.optJSONArray("questions").length()>0?"等待回复":!MobileState.activeTurnId(currentThread).isEmpty()?"正在处理":"已连接电脑")
+            : currentThread.optBoolean("ready") && currentThread.optBoolean("interruptPending") ? "等待停止确认"
+            : currentThread.optBoolean("ready") ? (currentThread.optJSONArray("approvals")!=null&&currentThread.optJSONArray("approvals").length()>0?"等待审批":currentThread.optJSONArray("questions")!=null&&currentThread.optJSONArray("questions").length()>0?"等待回复":!MobileState.activeTurnId(currentThread).isEmpty()?(currentThread.optBoolean("sharedTurn")?"共享中 · 可插话和停止":"正在处理"):"已连接电脑")
             : MobileState.desktopQueueMode(currentState,currentThread) ? "电脑正在处理 · 可排队"
             : currentThread.has("desktopActivity") ? "电脑正在处理 · 只读进度"
             : "historyOnly".equals(currentThread.optString("syncStatus")) ? "仅可查看历史"
@@ -1212,7 +1285,7 @@ public final class MainActivity extends Activity {
           if(getPackageName().endsWith(".plus")) settingRow(items,"关于 Codex LAN+","本地独立安装版 · "+appVersion(),appUpdates::open);
           else settingRow(items,"检测更新","主／次版本提醒、GitHub 下载与电脑插件更新",appUpdates::open);
         settingRow(items,"清除本机配对","删除本机连接信息，重新配对电脑",()->new AlertDialog.Builder(this).setTitle("清除本机配对？").setMessage("手机上的连接信息将删除。电脑端的授权记录仍需在电脑撤销；EasyTier 配置保留。")
-            .setNegativeButton("返回",null).setPositiveButton("清除",(d,w)->{generation++;api.cancel();stopService(new android.content.Intent(this,SessionService.class));SessionService.latest=null;api=null;currentState=null;selectedThreadId="";drafts.clear();storage.clear();dialog.dismiss();connectionPage();}).show());
+            .setNegativeButton("返回",null).setPositiveButton("清除",(d,w)->{generation++;api.cancel();stopService(new android.content.Intent(this,SessionService.class));SessionService.latest=null;api=null;currentState=null;selectedThreadId="";drafts.clear();draftTargets.clear();storage.clear();dialog.dismiss();connectionPage();}).show());
         android.os.Handler refresh=new android.os.Handler(getMainLooper());Runnable networkRefresh=new Runnable(){public void run(){networkHint.setText(EasyTierVpnService.state);if(dialog.isShowing())refresh.postDelayed(this,1000);}};dialog.setOnDismissListener(d->refresh.removeCallbacks(networkRefresh));
         dialog.show();dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setLayout(-1,-1);refresh.post(networkRefresh);
     }
@@ -1295,6 +1368,7 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putBoolean("connectionGuideVisible",connectionGuideVisible);out.putBoolean("pairingInProgress",PairingCoordinator.busy()||pairingProgressCard!=null&&pairingProgressCard.getVisibility()==View.VISIBLE);
         if(api != null && composer != null)drafts.put(selectedThreadId,composer.getText().toString());
+        out.putBundle("draftTargets", new android.os.Bundle(draftTargets));
         out.putString("selectedChat",selectedThreadId);out.putStringArrayList("draftIds",new java.util.ArrayList<>(drafts.keySet()));out.putStringArrayList("draftValues",new java.util.ArrayList<>(drafts.values()));super.onSaveInstanceState(out);
     }
     private String error(Exception error) { String value = error.getMessage(); return value == null ? "连接失败，请检查地址、配对信息和网络" : value; }
